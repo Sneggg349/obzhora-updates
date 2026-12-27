@@ -1,7 +1,7 @@
 {
-  "version": "0.2.4",
+  "version": "0.2.5",
   "minNative": "1.0",
-  "notes": "Игра готова принимать настоящие звуки",
-  "url": "https://raw.githubusercontent.com/Sneggg349/obzhora-updates/main/bundles/0.2.4.zip",
-  "sha256": "8b539d6956454b808de529d0d41ba7133fc857b414f38c408a14f585ed0a8070"
+  "notes": "Работает на старых Android, меньше тратит батарею",
+  "url": "https://raw.githubusercontent.com/Sneggg349/obzhora-updates/main/bundles/0.2.5.zip",
+  "sha256": "c3ceb119b4beb67a2930c34f93f32f1df9f4b20b305aa751eeaad937bf7c13a6"
 }
