@@ -1,7 +1,7 @@
 {
-  "version": "0.8.1",
+  "version": "0.8.2",
   "minNative": "1.0",
-  "notes": "11 новых треков на обычных уровнях",
-  "url": "https://raw.githubusercontent.com/Sneggg349/obzhora-updates/main/bundles/0.8.1.zip",
-  "sha256": "ca4ffe0b632fc61bba43b4f9a4d9df971a4d686edba886ed59c5ea8f2aa73ea0"
+  "notes": "Новая музыка у боссов и ещё один трек на уровнях",
+  "url": "https://raw.githubusercontent.com/Sneggg349/obzhora-updates/main/bundles/0.8.2.zip",
+  "sha256": "75d61d12bdf4c6d522e46850be3ac521ff22b6827b67bc67727249c877a14f73"
 }
