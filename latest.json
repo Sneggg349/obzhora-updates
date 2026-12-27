@@ -1,7 +1,7 @@
 {
-  "version": "0.8.0",
+  "version": "0.8.1",
   "minNative": "1.0",
-  "notes": "Время на ход: не успел, здоровье начинает таять",
-  "url": "https://raw.githubusercontent.com/Sneggg349/obzhora-updates/main/bundles/0.8.0.zip",
-  "sha256": "3844e495b4d57aa08901b9886c62f0136d62d19f088063ab2085d302ec95b9b6"
+  "notes": "11 новых треков на обычных уровнях",
+  "url": "https://raw.githubusercontent.com/Sneggg349/obzhora-updates/main/bundles/0.8.1.zip",
+  "sha256": "ca4ffe0b632fc61bba43b4f9a4d9df971a4d686edba886ed59c5ea8f2aa73ea0"
 }
