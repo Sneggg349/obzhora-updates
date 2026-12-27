@@ -1,7 +1,7 @@
 {
-  "version": "0.5.1",
+  "version": "0.6.0",
   "minNative": "1.0",
-  "notes": "Все десять боссов нарисованы заново",
-  "url": "https://raw.githubusercontent.com/Sneggg349/obzhora-updates/main/bundles/0.5.1.zip",
-  "sha256": "4ffc5d56c40e16fa40ec3bc6500b18f28f3b3861d44bba8e1846cbbef6c56603"
+  "notes": "Новый интерфейс: чеки, разделочная доска, новые шрифт и иконки",
+  "url": "https://raw.githubusercontent.com/Sneggg349/obzhora-updates/main/bundles/0.6.0.zip",
+  "sha256": "a799f20348ee1b60584d798ad7b4561c23d5601c7af3499494c08ca463fd28a3"
 }
