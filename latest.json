@@ -1,7 +1,7 @@
 {
-  "version": "0.3.0",
+  "version": "0.4.0",
   "minNative": "1.0",
-  "notes": "100 уровней, бой дня, подарки за звёзды, новые способности монстров",
-  "url": "https://raw.githubusercontent.com/Sneggg349/obzhora-updates/main/bundles/0.3.0.zip",
-  "sha256": "dbedba333237354b19cb81260e3b8d44a871d82d0f49f1ac2315b79090761ce3"
+  "notes": "Новая музыка и настоящие звуки",
+  "url": "https://raw.githubusercontent.com/Sneggg349/obzhora-updates/main/bundles/0.4.0.zip",
+  "sha256": "dd250157a2d7d576f7519ea3ee4cb7d4477f7baa797eef748552365b0e0280e4"
 }
