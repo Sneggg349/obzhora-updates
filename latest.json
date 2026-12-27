@@ -1,7 +1,7 @@
 {
-  "version": "0.2.1",
+  "version": "0.2.3",
   "minNative": "1.0",
-  "notes": "Сообщение об обновлении, верный счёт ходов",
-  "url": "https://raw.githubusercontent.com/Sneggg349/obzhora-updates/main/bundles/0.2.1.zip",
-  "sha256": "a2bd13fe46b5dceee3b431f9812ba73fc7602cabbc89dfc1ad23b0667d41a7e8"
+  "notes": "Меньше нагрузка на телефон",
+  "url": "https://raw.githubusercontent.com/Sneggg349/obzhora-updates/main/bundles/0.2.3.zip",
+  "sha256": "36ac3c7624200ab710e433e74fbeb5ad6e476c64e9b29a676e8360d72b7692ee"
 }
