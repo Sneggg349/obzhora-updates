@@ -1,7 +1,7 @@
 {
-  "version": "0.2.3",
+  "version": "0.2.4",
   "minNative": "1.0",
-  "notes": "Меньше нагрузка на телефон",
-  "url": "https://raw.githubusercontent.com/Sneggg349/obzhora-updates/main/bundles/0.2.3.zip",
-  "sha256": "36ac3c7624200ab710e433e74fbeb5ad6e476c64e9b29a676e8360d72b7692ee"
+  "notes": "Игра готова принимать настоящие звуки",
+  "url": "https://raw.githubusercontent.com/Sneggg349/obzhora-updates/main/bundles/0.2.4.zip",
+  "sha256": "8b539d6956454b808de529d0d41ba7133fc857b414f38c408a14f585ed0a8070"
 }
