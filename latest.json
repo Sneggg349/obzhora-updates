@@ -1,7 +1,7 @@
 {
-  "version": "0.7.0",
+  "version": "0.7.1",
   "minNative": "1.0",
   "notes": "15 новых боссов со своими способностями, 175 уровней, новые Кактус и Призрак",
-  "url": "https://raw.githubusercontent.com/Sneggg349/obzhora-updates/main/bundles/0.7.0.zip",
-  "sha256": "6bc70823c713325770adfb8591422cadf341a376d908b0b0fc794f2ecab3680b"
+  "url": "https://raw.githubusercontent.com/Sneggg349/obzhora-updates/main/bundles/0.7.1.zip",
+  "sha256": "2773d2c205d45c79b0791fb82c23e960121e2cba7487c12e1e654d5e0f449359"
 }
