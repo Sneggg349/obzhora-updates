@@ -1,7 +1,7 @@
 {
-  "version": "0.7.2",
+  "version": "0.8.0",
   "minNative": "1.0",
-  "notes": "Кнопка «Открыть все уровни» в паузе и исправлен запуск на новых боссах",
-  "url": "https://raw.githubusercontent.com/Sneggg349/obzhora-updates/main/bundles/0.7.2.zip",
-  "sha256": "f951b3c1d0884a28a7377c9102773a7d803e12e125d99b1f869dc1aa5471fd34"
+  "notes": "Время на ход: не успел, здоровье начинает таять",
+  "url": "https://raw.githubusercontent.com/Sneggg349/obzhora-updates/main/bundles/0.8.0.zip",
+  "sha256": "3844e495b4d57aa08901b9886c62f0136d62d19f088063ab2085d302ec95b9b6"
 }
