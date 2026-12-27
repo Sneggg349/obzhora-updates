@@ -1,7 +1,7 @@
 {
-  "version": "0.2.5",
+  "version": "0.3.0",
   "minNative": "1.0",
-  "notes": "Работает на старых Android, меньше тратит батарею",
-  "url": "https://raw.githubusercontent.com/Sneggg349/obzhora-updates/main/bundles/0.2.5.zip",
-  "sha256": "c3ceb119b4beb67a2930c34f93f32f1df9f4b20b305aa751eeaad937bf7c13a6"
+  "notes": "100 уровней, бой дня, подарки за звёзды, новые способности монстров",
+  "url": "https://raw.githubusercontent.com/Sneggg349/obzhora-updates/main/bundles/0.3.0.zip",
+  "sha256": "dbedba333237354b19cb81260e3b8d44a871d82d0f49f1ac2315b79090761ce3"
 }
