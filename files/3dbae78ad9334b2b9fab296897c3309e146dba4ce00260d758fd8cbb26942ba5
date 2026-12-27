@@ -1,0 +1,70 @@
+// Обновление по воздуху. Работает только в приложении, в браузере ничего не делает.
+// Новая версия скачивается в фоне и ставится при следующем запуске или по кнопке в паузе, но не посреди боя.
+(function (root) {
+  'use strict';
+  const FEED = 'https://raw.githubusercontent.com/Sneggg349/obzhora-updates/main/feed.json'; // latest.json остаётся версиям до 0.8.3: они умеют качать только архив целиком
+  const cap = root.Capacitor, plugin = cap && cap.isNativePlatform && cap.isNativePlatform() && cap.Plugins && cap.Plugins.CapacitorUpdater;
+  const mem = {
+    get(k) { try { return localStorage.getItem('update-' + k) || ''; } catch (e) { return ''; } },
+    set(k, v) { try { v ? localStorage.setItem('update-' + k, v) : localStorage.removeItem('update-' + k); } catch (e) { /* не страшно */ } }
+  };
+  function newer(a, b) { // a новее b
+    const x = String(a).split('.').map(Number), y = String(b).split('.').map(Number);
+    for (let i = 0; i < 3; i++) if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) > (y[i] || 0);
+    return false;
+  }
+
+  const Update = {
+    native: !!plugin, newer, status: '', ready: null, onChange: () => {}, onFresh: () => {},
+    say(status) { Update.status = status; Update.onChange(); },
+
+    async apply() {
+      const u = Update.ready;
+      if (!u) return;
+      // Если версия не запустится, плагин вернёт прежнюю. Помечаем её, чтобы не ставить по кругу.
+      mem.set('tried', u.version); mem.set('ready', '');
+      await plugin.set({ id: u.id });
+    },
+
+    async check() {
+      if (!plugin || Update.busy) return;
+      Update.busy = true;
+      try {
+        Update.say('Ищу обновление…');
+        const r = await fetch(FEED + '?t=' + Date.now(), { cache: 'no-store' });
+        if (!r.ok) throw new Error('HTTP ' + r.status);
+        const f = await r.json();
+        if (!newer(f.version, root.GAME_VERSION)) return Update.say('Последняя версия');
+        if (mem.get('tried') === f.version) return Update.say('Версия ' + f.version + ' не запустилась, жду следующую');
+        const { native } = await plugin.current();
+        if (newer(f.minNative || '0', native)) return Update.say('Нужно скачать новое приложение');
+        if (!Update.ready || Update.ready.version !== f.version) {
+          Update.say('Скачиваю ' + f.version + '…');
+          // Плагин сверяет суммы и качает только те файлы, которых нет в приложении и в прошлых обновлениях.
+          const manifest = Object.entries(f.files).map(([file_name, file_hash]) => ({ file_name, file_hash, download_url: f.base + file_hash }));
+          const b = await plugin.download({ url: f.base, version: f.version, manifest });
+          Update.ready = { id: b.id, version: f.version };
+          mem.set('ready', JSON.stringify(Update.ready));
+        }
+        Update.say('Готова версия ' + f.version);
+      } catch (e) {
+        Update.say('Не удалось проверить обновление');
+        console.warn('update', e);
+      } finally { Update.busy = false; }
+    },
+
+    async start() { // вызывается после того, как игра успешно запустилась
+      if (!plugin) return;
+      await plugin.notifyAppReady();
+      if (mem.get('tried') === root.GAME_VERSION) { mem.set('tried', ''); Update.fresh = true; Update.onFresh(); }
+      try { Update.ready = JSON.parse(mem.get('ready') || 'null'); } catch (e) { /* битая запись */ }
+      if (Update.ready && newer(Update.ready.version, root.GAME_VERSION)) {
+        try { return await Update.apply(); } catch (e) { mem.set('tried', ''); }
+      }
+      Update.ready = null; mem.set('ready', '');
+      Update.check();
+      document.addEventListener('visibilitychange', () => { if (!document.hidden) Update.check(); });
+    }
+  };
+  root.Update = Update;
+})(self);
