@@ -1,0 +1,281 @@
+// Карта-кухня: прокручивается снизу вверх, по пять уровней на участок, пятый это логово босса.
+// Картинка зоны из assets/map/zone_1.png ... zone_10.png (если есть в ready.json) заменяет нарисованный фон.
+(function (root) {
+  const INK = '#3a1410', CH = 500, FOOT = 40, HEAD = 90, PER = 5, ZONE = 25;
+  const ZONES = ['Разделочный стол', 'Плита', 'Холодильник', 'Кладовая', 'Раковина', 'Духовка', 'Кондитерская', 'Погреб', 'Обеденный зал', 'Тронная кухня'];
+  // Точки участка: доля ширины и высота от его низа. Нечётные участки зеркальные.
+  const SPOT = [[.22, 50], [.52, 100], [.8, 165], [.6, 245], [.35, 300]], AROUND = [[.67, 350], [.8, 440]], PROPS = [[.86, 62], [.14, 165], [.9, 300]];
+  const LAIR = {
+    crab: ['pool', '#5fb7d4'], wizard: ['pot', '#7c4bb0'], icecream: ['fridge', '#a9dcec'], chili: ['oven', '#c93a2a'], octopus: ['tent', '#2f9c94'], raccoon: ['box', '#b98550'], cheese: ['cave', '#d9a92c'], cupcake: ['cake', '#8a5236'], toaster: ['oven', '#93a3ad'], king: ['throne', '#7b3aa6'],
+    sausage: ['barrel', '#a8662f'], popcorn: ['tent', '#d8372c'], pizza: ['oven', '#b5552f'], coffee: ['pot', '#7a4a2c'], pickle: ['barrel', '#5e8a35'], sushi: ['box', '#b3262e'], onion: ['cave', '#a5679f'], noodle: ['pot', '#c94a34'], eggs: ['box', '#b9ad98'], spider: ['cave', '#c25f8d'],
+    mixer: ['cake', '#d98aa8'], garlic: ['throne', '#8c1f2f'], burger: ['tent', '#e0962a'], fridge: ['fridge', '#8fd0b4'], chicken: ['oven', '#4c4650'], dumpling: ['pot', '#5c7a45'], clown: ['tent', '#e56fa4'], taco: ['tent', '#e07a2c'], squid: ['pool', '#6a62c4'], melon: ['barrel', '#3f8d3f'],
+    banana: ['jar', '#f0c93c'], avocado: ['jar', '#79a83c'], blender: ['jar', '#8bcf4e'], coconut: ['cave', '#8a5a34'], fries: ['box', '#d6322a'], genie: ['pot', '#d99a2b'], beet: ['throne', '#8d2356'], fugu: ['pool', '#3f9fc0'], golem: ['pot', '#b9693a'], cake: ['cake', '#f0b8cc']
+  };
+  const mix = (hex, k) => { // k > 0 светлее, k < 0 темнее
+    const m = /^rgb\((\d+),(\d+),(\d+)/.exec(hex), n = m ? m[1] << 16 | m[2] << 8 | m[3] : parseInt(hex.slice(1), 16), f = v => Math.round(k > 0 ? v + (255 - v) * k : v * (1 + k));
+    return `rgb(${f(n >> 16)},${f(n >> 8 & 255)},${f(n & 255)})`;
+  };
+  const rnd = seed => () => { seed = (seed * 16807 + 11) % 2147483647; return seed / 2147483647; };
+
+  // ---------- кисть ----------
+  function shape(c, d, fill, line = 5) { const p = new Path2D(d); if (fill) { c.fillStyle = fill; c.fill(p); } if (line) { c.strokeStyle = INK; c.lineWidth = line; c.lineJoin = c.lineCap = 'round'; c.stroke(p); } return p; }
+  const mark = (c, d, color, w) => { c.strokeStyle = color; c.lineWidth = w; c.lineCap = c.lineJoin = 'round'; c.stroke(new Path2D(d)); };
+  const box = (x, y, w, h, r) => `M${x + r} ${y}h${w - 2 * r}q${r} 0 ${r} ${r}v${h - 2 * r}q0 ${r} ${-r} ${r}h${2 * r - w}q${-r} 0 ${-r} ${-r}v${2 * r - h}q0 ${-r} ${r} ${-r}z`;
+  const ring = (x, y, r) => `M${x - r} ${y}a${r} ${r} 0 1 0 ${2 * r} 0a${r} ${r} 0 1 0 ${-2 * r} 0z`;
+  // тень справа внутри формы, как у монстров: свет слева сверху
+  function solid(c, d, color, line = 5, dx = -9) { const p = shape(c, d, mix(color, -.25), 0); c.save(); c.clip(p); c.translate(dx, dx * .6); c.fillStyle = color; c.fill(p); c.restore();
+    c.save(); c.clip(p); c.translate(line * .9, line); c.globalAlpha = .55; c.strokeStyle = mix(color, .45); c.lineWidth = line; c.lineJoin = 'round'; c.stroke(p); c.restore(); // блик по левому верхнему краю
+    shape(c, d, '', line); }
+
+  // ---------- предметы, коробка 100 на 100 с нулём в середине ----------
+  const art = (c, key, y = 0, s = 84) => c.drawImage(Art.sprite(key, 150), -s / 2, y - s / 2, s, s);
+  const PROP = {
+    fork: c => art(c, 'icon:fork', 0, 96), whisk: c => art(c, 'icon:shuffle', 0, 96), pepper: c => art(c, 'icon:pepper', 0, 88), crate: c => art(c, 'box:2', 0, 96),
+    board(c, k) { c.rotate(-.12); solid(c, 'M-46-34H34Q46-34 46-22V-12H58Q68-12 68 0Q68 12 58 12H46V22Q46 34 34 34H-46Q-58 34-58 22V-22Q-58-34-46-34Z', '#e0a566'); shape(c, ring(57, 0, 4), INK, 0); mark(c, 'M-44-18H28M-44 20H20', '#c78748', 3); c.rotate(.12); art(c, 'tile:' + k, -6, 66); },
+    dish(c, k) { shape(c, 'M-54 14a54 25 0 1 0 108 0a54 25 0 1 0-108 0z', '#f4f7f5'); mark(c, 'M-37 12a37 15 0 1 0 74 0a37 15 0 1 0-74 0z', '#c3d3d6', 4); art(c, 'tile:' + k, -8, 72); },
+    frozen(c, k) { solid(c, 'M-56 38L-50 4Q-40-8-26 0Q-14-14 2-2Q18-14 30-2Q46-8 52 6L56 38Z', '#bfe9f6'); mark(c, 'M-40 14V26M-8 10V22', '#fff', 6); art(c, 'tile:' + k, -22, 74); },
+    stove(c) { PROP.burner(c); c.scale(1, 1 / .82); art(c, 'icon:pan', -8, 88); },
+    jar(c, k) { const col = ['#e9843a', '#8fbf4d', '#d9483b', '#f0c040', '#8a5bc0'][k]; solid(c, box(-26, -26, 52, 68, 9), col); solid(c, box(-28, -42, 56, 17, 3), '#f3dcae'); mark(c, 'M-14-10V24', '#ffffff80', 6); },
+    sack(c) { solid(c, 'M-34 40Q-46-2-14-20L-22-40H22L14-20Q46-2 34 40Z', '#d8b98a'); mark(c, 'M-15-20H15', '#8f3a22', 7); },
+    burner(c) { c.scale(1, .82); shape(c, ring(0, 0, 44), '#241d24'); mark(c, ring(0, 0, 30), '#ff7a2c', 7); mark(c, ring(0, 0, 15), '#ffc24a', 6); },
+    ice(c) { c.rotate(-.2); solid(c, box(-30, -30, 60, 60, 12), '#a7dff2'); mark(c, 'M-15-14H4M-15-4V8', '#fff', 6); },
+    plates(c) { for (const y of [26, 12, -2]) { shape(c, `M-44 ${y}a44 17 0 1 0 88 0a44 17 0 1 0-88 0z`, '#f4f7f5'); } mark(c, 'M-24-2a24 8 0 1 0 48 0a24 8 0 1 0-48 0z', '#5fa8c9', 4); },
+    foam(c) { for (const [x, y, r] of [[-18, 12, 24], [18, 16, 19], [6, -16, 15], [-26, -22, 8]]) { shape(c, ring(x, y, r), '#e8fbff', 4); mark(c, `M${x - r * .5} ${y - r * .1}q0 ${-r * .4} ${r * .4} ${-r * .45}`, '#fff', 4); } },
+    coal(c) { for (const [x, y, r] of [[-20, 14, 20], [18, 16, 22], [0, -12, 20]]) { shape(c, ring(x, y, r), '#3b2526'); mark(c, `M${x - r * .4} ${y}l${r * .4}-6l${r * .4} 9`, '#ff8b32', 5); } },
+    candy(c) { c.rotate(-.35); solid(c, 'M-24 0L-46-17V17ZM24 0L46-17V17Z', '#fff1c9', 4); solid(c, ring(0, 0, 26), '#e84f86'); mark(c, 'M-10-18Q6-4-6 20M8-20Q20-4 10 18', '#fff', 6); },
+    barrel(c) { solid(c, 'M-28-40H28Q42 0 28 40H-28Q-42 0-28-40Z', '#9a6234'); mark(c, 'M-33-20H33M-33 20H33', '#4c4650', 8); },
+    candle(c) { solid(c, box(-13, -10, 26, 50, 5), '#f4e6c4'); shape(c, 'M0-46Q17-26 0-13Q-17-26 0-46Z', '#ffb52e', 4); shape(c, 'M-28 40H28', '', 7); },
+    gold(c) { for (const [x, y] of [[-20, 20], [18, 22], [0, -4]]) { shape(c, ring(x, y, 20), '#ffc93c'); mark(c, ring(x, y, 11), '#c98612', 4); } },
+    none() {}
+  };
+
+  // ---------- фон зон ----------
+  const fill = (c, w, color) => { c.fillStyle = color; c.fillRect(0, 0, w, CH); };
+  // Та же плитка-кабанчик, что на стене в бою: тон у каждой свой, сверху блик.
+  function tiles(c, w, [base, light, dark, gap, shine], tw = 56, th = 26) {
+    fill(c, w, gap);
+    for (let y = CH - th, r = 0; y > -th; y -= th, r++) for (let k = -1; k * tw < w + tw; k++) {
+      const x = k * tw + (r % 2) * tw / 2, n = (r * 7 + k * 5 + r * k) % 6;
+      c.fillStyle = n === 1 ? light : n === 4 ? dark : base; c.fillRect(x + 1.5, y + 1.5, tw - 3, th - 3);
+      c.fillStyle = shine; c.globalAlpha = .45; c.fillRect(x + 4, y + 4, tw - 9, 2.5); c.globalAlpha = 1;
+    }
+  }
+  function shelf(c, w, y, h = 14, top = '#b86a33', low = '#8a481d', shine = '#e6a261') { // полка, как под банками на кухне
+    c.fillStyle = '#0003'; c.fillRect(0, y + h, w, 7); c.fillStyle = low; c.fillRect(0, y, w, h); c.fillStyle = top; c.fillRect(0, y, w, h - 5); c.fillStyle = shine; c.fillRect(0, y + 2, w, 3); mark(c, `M-9 ${y}H${w + 9}M-9 ${y + h}H${w + 9}`, INK, 4);
+  }
+  const GROUND = [
+    (c, w) => { for (let x = 0, i = 0; x < w; x += 65, i++) { c.fillStyle = i % 2 ? '#b8703a' : '#c27a42'; c.fillRect(x, 0, 65, CH); mark(c, `M${x + 22} 0Q${x + 34} 125 ${x + 22} 250T${x + 22} 500M${x + 46} 0Q${x + 38} 125 ${x + 46} 250T${x + 46} 500`, '#a8622f', 3); c.fillStyle = '#dd9a5c'; c.fillRect(x + 3, 0, 3, CH); mark(c, `M${x} 0V500`, '#7a431c', 4); } },
+    (c, w) => { for (let y = 0; y < CH; y += 125) { c.fillStyle = '#3d3846'; c.fillRect(0, y, w, 125); c.fillStyle = '#474152'; c.fillRect(0, y, w, 108); c.fillStyle = '#665f73'; c.fillRect(0, y + 4, w, 4); mark(c, `M0 ${y}H${w}`, '#251f2b', 6); } },
+    (c, w) => { tiles(c, w, ['#4d9fc0', '#58abca', '#4594b5', '#2f7394', '#a5dcee']); for (let y = 110; y < CH; y += 250) { shelf(c, w, y, 14, '#d6f1f8', '#8cc3d8', '#fff'); for (let x = 10, i = 0; x < w; x += 46, i++) { c.fillStyle = '#e9faff'; c.fill(new Path2D(`M${x} ${y + 15}h16l-8 ${14 + i * 7 % 16}z`)); } } },
+    (c, w) => { tiles(c, w, ['#5f7a3a', '#6a8642', '#567034', '#3c5224', '#93ad62']); for (let y = 110; y < CH; y += 250) shelf(c, w, y); },
+    (c, w) => { tiles(c, w, ['#1f7a72', '#25857c', '#1a7068', '#0f5550', '#3b9a8f']); for (let y = 62; y < CH; y += 125) mark(c, `M-20 ${y}${'q16-14 32 0t32 0'.repeat(9)}`, '#7fd0c8', 5); },
+    (c, w) => { tiles(c, w, ['#9a3f29', '#a84a30', '#8b3623', '#5d2016', '#cf7650'], 70, 32); const g = c.createLinearGradient(0, 0, w, 0); g.addColorStop(0, '#ff8b3277'); g.addColorStop(.28, '#ff8b3200'); g.addColorStop(.72, '#ff8b3200'); g.addColorStop(1, '#ff8b3277'); c.fillStyle = g; c.fillRect(0, 0, w, CH); },
+    (c, w, r) => { tiles(c, w, ['#d9709b', '#e27fa7', '#cf648f', '#a4446c', '#f7b3cc']); for (let i = 0; i < 30; i++) { const x = r() * w, y = r() * CH, a = r() * 6; mark(c, `M${x} ${y}l${Math.cos(a) * 9} ${Math.sin(a) * 9}`, ['#fff', '#ffd25a', '#8fe0d8', '#fdf0d0'][i % 4], 5); } },
+    (c, w) => tiles(c, w, ['#54496f', '#5f537c', '#4b4164', '#322a46', '#857a9f'], 84, 42),
+    (c, w) => { fill(c, w, '#7a2420'); c.fillStyle = '#8f2e28'; for (let x = 0; x < w; x += 50) c.fillRect(x, 0, 25, CH); c.fillStyle = '#c4473c'; c.globalAlpha = .45; for (let y = 12; y < CH; y += 50) c.fillRect(0, y, w, 25); c.globalAlpha = 1; },
+    (c, w) => { tiles(c, w, ['#5a2b63', '#63316c', '#52265a', '#3f1b47', '#75407e']); for (let y = 0, r = 0; y < CH; y += 125, r++) for (let x = r % 2 ? 0 : 65; x < w + 20; x += 130) { c.fillStyle = '#e2a93a'; c.fill(new Path2D(`M${x} ${y + 46}l11 15l-11 15l-11-15z`)); c.fillStyle = '#ffd772'; c.fill(new Path2D(`M${x} ${y + 46}l0 30l-11-15z`)); } }
+  ];
+  const DECOR = [['board:1', 'fork', 'jar:0', 'board:2', 'whisk'], ['stove', 'pepper', 'burner'], ['frozen:3', 'jar:4', 'ice', 'frozen:1'], ['crate', 'sack', 'jar:1', 'barrel', 'jar:3'], ['foam', 'plates', 'whisk', 'foam'], ['coal', 'stove', 'pepper'], ['candy', 'dish:4', 'candle', 'jar:2'], ['barrel', 'crate', 'candle', 'sack'], ['dish:1', 'candle', 'dish:2', 'fork', 'dish:3'], ['gold', 'candle', 'dish:4']];
+
+  // ---------- логова: 200 на 190, ноль внизу посередине, вход тёмный ----------
+  const DOOR = 'M-64 0V-72Q-64-134 0-134Q64-134 64-72V0Z';
+  const door = (c, glow = '#2a1020', d = DOOR) => { shape(c, d, glow); };
+  const HOUSE = {
+    pot(c, k) { solid(c, 'M-88-120H-104Q-112-120-112-108V-88Q-112-76-104-76H-88ZM88-120H104Q112-120 112-108V-88Q112-76 104-76H88Z', mix(k, -.2)); solid(c, 'M-92-146H92V-24Q92 0 68 0H-68Q-92 0-92-24Z', k); solid(c, 'M-98-150Q-90-178 0-180Q90-178 98-150Z', mix(k, .2)); solid(c, ring(0, -184, 11), mix(k, -.3)); door(c); mark(c, 'M-80-128V-40', mix(k, .5), 6); },
+    oven(c, k) { solid(c, box(-96, -176, 192, 176, 14), k); shape(c, 'M-96-146H96', '', 4); for (const x of [-66, -36, 36, 66]) shape(c, ring(x, -161, 8), '#f7f3ea', 4); solid(c, box(-22, -170, 44, 17, 4), '#4c9a45', 4, -4); door(c, '#5a1a12'); c.fillStyle = '#ff8b3255'; c.fill(new Path2D('M-58-3V-40Q0-74 58-40V-3Z')); },
+    fridge(c, k) { solid(c, box(-92, -188, 184, 188, 22), k); door(c, '#24435c'); for (const x of [-46, -22, 6, 30]) shape(c, `M${x}-128h18l-9 ${28 + Math.abs(x) % 13}z`, '#eefaff', 3); mark(c, 'M78-130V-80', '#f7f3ea', 9); mark(c, 'M-78-168H-30', '#fff', 7); },
+    jar(c, k) { solid(c, 'M-70-150Q-96-140-96-112V-22Q-96 0-74 0H74Q96 0 96-22V-112Q96-140 70-150Z', mix(k, .35)); solid(c, box(-74, -180, 148, 32, 8), '#c9372c'); door(c, mix(k, -.62)); mark(c, 'M-82-108V-34', '#fff', 8); },
+    barrel(c, k) { solid(c, 'M-78-180H78Q118-90 78 0H-78Q-118-90-78-180Z', k); mark(c, 'M-40-178V-4M40-178V-4M0-178V-130', mix(k, -.35), 4); mark(c, 'M-90-150H90M-90-24H90', '#4c4650', 13); door(c); },
+    tent(c, k) { solid(c, 'M-96-104L-84 0H84L96-104Z', '#fdf0d0'); for (const x of [-72, -24, 24, 72]) { c.fillStyle = k; c.fillRect(x - 12, -100, 24, 97); } shape(c, 'M-96-104L-84 0H84L96-104Z', ''); solid(c, 'M0-182Q-40-120-108-108Q-108-86-86-86Q-64-86-64-104Q-64-86-43-86Q-22-86-22-104Q-22-86 0-86Q22-86 22-104Q22-86 43-86Q64-86 64-104Q64-86 86-86Q108-86 108-108Q40-120 0-182Z', k); shape(c, 'M0-182V-206L28-196L0-186', '#ffc93c', 4); door(c, '#2a1020', 'M-52 0Q-52-60 0-96Q52-60 52 0Z'); },
+    cake(c, k) { solid(c, box(-94, -130, 188, 130, 12), k); mark(c, 'M-94-66H94', '#fff1dc', 14); solid(c, 'M-100-128Q-100-170-40-168Q0-196 40-168Q100-170 100-128Q100-104 84-104Q70-104 70-122Q70-92 52-92Q34-92 34-116Q34-104 18-104Q0-104 0-120Q0-90-20-90Q-38-90-38-118Q-38-102-54-102Q-70-102-70-120Q-70-96-84-96Q-100-96-100-128Z', '#fff1dc'); solid(c, ring(0, -188, 15), '#d92b3a', 4, -4); door(c, '#2a1020', 'M-56 0V-50Q-56-104 0-104Q56-104 56-50V0Z'); },
+    cave(c, k) { solid(c, 'M-104 0Q-112-60-88-96Q-84-150-40-160Q-6-196 34-168Q82-162 88-108Q114-70 104 0Z', k); for (const [x, y, r] of [[-72, -100, 11], [66, -128, 13], [-18, -160, 9], [86, -48, 9], [-88, -44, 8]]) { c.fillStyle = mix(k, -.38); c.fill(new Path2D(ring(x, y, r))); } door(c); },
+    box(c, k) { solid(c, 'M-92-130L-124-168L-30-160L0-130L30-160L124-168L92-130Z', mix(k, .22)); solid(c, box(-94, -134, 188, 134, 6), k); door(c, '#2a1020', 'M-60 0V-62Q-60-114 0-114Q60-114 60-62V0Z'); mark(c, 'M-80-118V-90M80-118V-90', mix(k, .45), 7); },
+    pool(c, k) { solid(c, 'M10-158V-186Q10-200 24-200H52Q66-200 66-186V-128H48V-182H28V-158Z', '#c9d4d8', 4, -5); shape(c, 'M20-160Q14-140 20-128Q26-140 20-160Z', '#a8e6f2', 3); solid(c, box(-104, -134, 208, 134, 20), '#d5dee2'); door(c, mix(k, -.45), box(-86, -118, 172, 112, 14)); c.fillStyle = k; c.fill(new Path2D('M-83-50q14-12 28 0t28 0t28 0t28 0t28 0t26 0V-20q0 11-11 11H-72q-11 0-11-11Z')); },
+    throne(c, k) { for (const x of [-92, 66]) { solid(c, box(x, -150, 26, 150, 4), '#e2b04a'); solid(c, box(x - 6, -164, 38, 17, 4), '#ffcf5c'); } solid(c, 'M-76 0V-96Q-76-168 0-168Q76-168 76-96V0Z', k); door(c, '#2a1020', 'M-60 0V-74Q-60-132 0-132Q60-132 60-74V0Z'); solid(c, 'M-34-158L-42-204L-18-184L0-212L18-184L42-204L34-158Z', '#ffc93c'); }
+  };
+
+  // ---------- дорожка ----------
+  const flip = (k, x) => (k % 2 ? 1 - x : x);
+  const spot = n => { const k = Math.floor((n - 1) / PER), [x, y] = SPOT[(n - 1) % PER]; return [flip(k, x), k * CH + y]; }; // высота от низа карты
+  const between = n => (n % PER ? [] : AROUND.map(([x, y]) => [flip(n / PER - 1, x), (n / PER - 1) * CH + y]));
+  function road(n, w) { // плавная линия от уровня n до следующего
+    const line = [...(n > 1 ? [...between(n - 1).slice(-1), ...((n - 1) % PER ? [spot(n - 1)] : [])] : []), spot(n), ...between(n), spot(n + 1), ...(between(n + 1)[0] ? [between(n + 1)[0]] : [spot(n + 2)])].map(([x, y]) => [x * w, y]);
+    const first = n > 1 ? 1 : 0, last = first + between(n).length, out = [];
+    for (let i = first; i <= last; i++) {
+      const a = line[i - 1] || line[i], b = line[i], c = line[i + 1], d = line[i + 2] || c;
+      for (let s = 0; s < 12; s++) { const t = s / 12, f = j => .5 * (2 * b[j] + (c[j] - a[j]) * t + (2 * a[j] - 5 * b[j] + 4 * c[j] - d[j]) * t * t + (3 * b[j] - a[j] - 3 * c[j] + d[j]) * t ** 3); out.push([f(0), f(1)]); }
+    }
+    return out.concat([line[last + 1]]);
+  }
+
+  // ---------- карта ----------
+  // api: save, levels, icon, face, dialog, close, start(n), back(), calm
+  root.KitchenMap = function (api) {
+    const $ = id => document.getElementById(id), { save, levels } = api, last = levels.length, parts = Math.ceil(last / PER);
+    const el = $('map'), view = $('m-view'), world = $('m-world'), plate = $('m-plate'), cart = $('cart');
+    let on = false, w = 0, picked = 1, reach = 1, ride = null, stand = 1, left = false, live = new Map(), sign = -1, star = '';
+    const total = parts * CH + FOOT + HEAD, top = () => (save.all ? last : reach), here = () => Math.min(reach, last);
+    const locked = () => ride && !ride.free; // поездка к новому уровню не прерывается, прогулку можно сменить на ходу
+    const lit = k => k * PER + 1 <= top();
+
+    function paint(k, cv) { // один участок
+      const q = Math.min(2, devicePixelRatio || 1), c = cv.getContext('2d'), z = Math.floor(k * PER / ZONE), r = rnd(k * 97 + 5);
+      cv.width = Math.round(w * q); cv.height = CH * q; c.scale(q, q);
+      const im = Art.image && Art.image(`map/zone_${z + 1}.jpg`);
+      if (im) c.drawImage(im, 0, 0, w, CH); else GROUND[z % GROUND.length](c, w, r);
+      if (k * PER % ZONE === 0 && k) shelf(c, w, CH - 24, 22, '#c97a3c', '#94501f'); // край полки между зонами
+      const at = (x, y, s, f) => { c.save(); c.translate(flip(k, x) * w, CH - y); c.scale(s, s); f(); c.restore(); };
+      if (!im) PROPS.forEach(([x, y], i) => { const set = DECOR[z % DECOR.length]; at(x, y, .8, () => { const [name, arg] = set[(k * 3 + i) % set.length].split(':'); c.fillStyle = '#0003'; c.beginPath(); c.ellipse(4, 42, 46, 9, 0, 0, 7); c.fill(); PROP[name](c, arg); }); });
+      // дорожка: пройденная горчичная, впереди светлая
+      for (const [color, width, dash] of [[INK, 27], ['', 19], ['#8f5a3055', 3, [3, 13]]]) for (let n = Math.max(1, k * PER); n <= Math.min(last - 1, k * PER + PER); n++) {
+        const p = new Path2D(); road(n, w).forEach(([x, y], i) => p[i ? 'lineTo' : 'moveTo'](x, CH - (y - k * CH)));
+        c.setLineDash(dash || []); c.lineCap = c.lineJoin = 'round'; c.lineWidth = width; c.strokeStyle = color || (n < reach ? '#f5b53a' : '#fdf0d0'); c.stroke(p);
+      }
+      c.setLineDash([]);
+      const n = k * PER + PER, kind = levels[n - 1].enemy.kind, [type, color] = LAIR[kind] || ['cave', '#8a5a34'], beaten = n < reach;
+      at(SPOT[4][0], SPOT[4][1] + 14, .92, () => {
+        c.fillStyle = '#0003'; c.beginPath(); c.ellipse(0, 0, 118, 14, 0, 0, 7); c.fill();
+        HOUSE[type](c, color);
+        c.save(); c.translate(0, -2); c.scale(.72, .72); Art.monster(c, kind, { t: 1, hit: 0, attack: 0, hp: 1, lookX: 0, lookY: .4, alpha: 1 }); c.restore();
+        if (type === 'pool') { c.fillStyle = color; c.globalAlpha = .82; c.fill(new Path2D('M-83-24q14-10 28 0t28 0t28 0t28 0t28 0t26 0V-20q0 11-11 11H-72q-11 0-11-11Z')); c.globalAlpha = 1; }
+        if (beaten) { mark(c, 'M84-6V-92', INK, 11); mark(c, 'M84-6V-92', '#c88a50', 5); shape(c, 'M86-92Q106-104 122-92T150-92V-54Q136-46 122-54T86-54Z', '#fff'); } // сдался
+      });
+    }
+    function build(k) {
+      const box = document.createElement('div'), cv = document.createElement('canvas'), dark = document.createElement('i');
+      box.className = 'part' + (lit(k) ? ' lit' : ''); box.style.top = total - FOOT - (k + 1) * CH + 'px'; box.style.height = CH + 'px';
+      dark.className = 'dark'; box.append(cv);
+      for (let n = k * PER + 1; n <= k * PER + PER; n++) {
+        const [x, y] = spot(n), b = document.createElement('button'), stars = save.stars[n] || 0, l = levels[n - 1];
+        b.dataset.n = n; if (n > 99) b.style.fontSize = '15px'; b.style.left = x * 100 + '%'; b.style.top = CH - (y - k * CH) + 'px';
+        b.innerHTML = `<b>${n}</b><em style="width:${stars * 16}px"></em>`;
+        b.setAttribute('aria-label', `${l.boss ? Lang.t('Логово босса') + ' ' + Lang.t(Art.NAMES[l.enemy.kind]) + ', ' : ''}${Lang.t('Уровень ' + n)}, ${Lang.t('Звёзд ' + stars)}`);
+        b.onclick = () => { if (!locked()) { Sound.start(); Sound.play('click'); choose(n); drive(n); } };
+        box.append(b);
+      }
+      box.append(dark); world.append(box); live.set(k, box); dress(k); paint(k, cv);
+    }
+    function dress(k) { // вид кнопок без перерисовки холста
+      const box = live.get(k); if (!box) return;
+      box.classList.toggle('lit', lit(k));
+      for (const b of box.querySelectorAll('button')) { const n = +b.dataset.n; b.className = (levels[n - 1].boss ? 'lair' : 'dish') + (n > top() ? ' shut' : n < reach ? ' done' : '') + (n === picked ? ' now' : ''); b.tabIndex = lit(k) ? 0 : -1; }
+    }
+    function sweep() { // рисуем только то, что рядом с экраном
+      if (!on) return;
+      const low = total - FOOT - view.scrollTop - view.clientHeight, a = Math.max(0, Math.floor((low - 250) / CH)), b = Math.min(parts - 1, Math.floor((low + view.clientHeight + 250) / CH));
+      for (const [k, box] of live) if (k < a || k > b) { box.querySelector('canvas').width = 0; box.remove(); live.delete(k); }
+      for (let k = a; k <= b; k++) if (!live.has(k)) build(k);
+      const z = Math.max(0, Math.min(ZONES.length - 1, Math.floor((low + view.clientHeight * .5) / CH * PER / ZONE)));
+      const name = Lang.t(ZONES[z]); if (name !== sign) { sign = name; $('m-zone').textContent = name; }
+    }
+    const height = y => total - FOOT - y; // от верха мира
+    const look = y => { view.scrollTop = height(y) - view.clientHeight * .56; };
+    // На уровне тележка стоит над тарелкой, у логова перед входом рядом с номером, чтобы не закрывать босса, в пути едет по дорожке.
+    const stop = n => (n % PER ? [0, 27] : [flip(Math.floor((n - 1) / PER), 1) ? 72 : -72, -42]);
+    function park(x, y, back, bob = 0) { cart.style.transform = `translate(${x - 44}px,${height(y) - 84 - bob}px) scaleX(${back ? -1 : 1})`; }
+    function rest() { const [x, y] = spot(stand), [dx, up] = stop(stand); park(x * w + dx, y, left, up); } // стоит в ту сторону, куда ехала
+    function settle(n) { // поставить без поездки: смотрит туда, куда дорога привела к этому уровню
+      stand = n; left = false; if (n < 2) return;
+      const p = road(n - 1, w); for (let i = p.length - 1; i; i--) { const dx = p[i][0] - p[i - 1][0]; if (Math.abs(dx) > .2) { left = dx < 0; break; } }
+    }
+    const measure = pts => { const len = [0]; for (let i = 1; i < pts.length; i++) len[i] = len[i - 1] + Math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]); return len; };
+    // Прогулка к любому открытому уровню, вперёд или назад. Издалека едет только последние пять уровней.
+    function drive(n) {
+      if (n > top() || !w) return;
+      let near = stand, pts = [], marks = [], A = stop(stand);
+      if (ride) { // передумали на ходу: с места до ближайшего уровня в нужную сторону
+        const at = ride.at, m = ride.marks; let j = 0; while (j < m.length - 2 && m[j + 1].i < at.i) j++;
+        const a = m[j], b = m[j + 1], ahead = (n - a.n) * (b.n - a.n) > 0;
+        near = ahead ? b.n : a.n; A = at.off; marks = [{ n: ahead ? a.n : b.n, i: 0 }];
+        pts = [[at.x, at.y], ...(ahead ? ride.pts.slice(at.i, b.i + 1) : ride.pts.slice(a.i, at.i).reverse())];
+      } else if (n === stand) return;
+      const dir = Math.sign(n - near);
+      if (Math.abs(n - near) > 5) { near = n - dir * 5; pts = []; marks = []; A = stop(near); }
+      if (!pts.length) pts = [[spot(near)[0] * w, spot(near)[1]]];
+      marks.push({ n: near, i: pts.length - 1 });
+      for (let k = near; k !== n; k += dir) { const leg = dir > 0 ? road(k, w) : road(k - 1, w).reverse(); pts.push(...leg.slice(1)); marks.push({ n: k + dir, i: pts.length - 1 }); }
+      const len = measure(pts), all = len[len.length - 1];
+      ride = { free: true, pts, len, marks, A, goal: n, t: 0, ms: api.calm ? .01 : Math.max(.5, Math.min(2.2, all / 260)), at: { i: 1, x: pts[0][0], y: pts[0][1], off: A } };
+    }
+
+    function choose(n) {
+      const was = picked; picked = n; dress(Math.floor((was - 1) / PER)); dress(Math.floor((n - 1) / PER));
+      const l = levels[n - 1], open = n <= top();
+      plate.innerHTML = Lang.html(`<button class="main" ${open ? '' : 'disabled'}><span><b>${open ? 'В бой' : 'Закрыто'}</b><small>${open ? `${l.boss ? 'Босс' : 'Уровень'} ${n}. ${Art.NAMES[l.enemy.kind]}` : `Сначала пройди уровень ${here()}`}</small></span></button>`);
+      const b = plate.firstChild; b.prepend(api.face(l.enemy.kind, false));
+      b.onclick = () => { if (!locked()) { Sound.start(); Sound.play('click'); api.start(n); } };
+    }
+    function size() {
+      const now = world.clientWidth; if (!on || !now) return;
+      if (now !== w) { w = now; if (ride && ride.free) { stand = ride.goal; ride = null; } for (const box of live.values()) box.remove(); live.clear(); }
+      sweep(); if (!ride) rest();
+    }
+    function zones() {
+      api.dialog(`<h1>Кухня</h1><div class="zones">${ZONES.map((name, z) => {
+        const from = z * ZONE + 1, open = from <= top(); let sum = 0; for (let n = from; n < from + ZONE; n++) sum += save.stars[n] || 0;
+        return `<button data-do="${z}" ${open ? '' : 'disabled'}><span>${name}</span><small>${open ? `Звёзд ${sum} из ${ZONE * 3}` : `С ${from}-го уровня`}</small></button>`; }).join('')}</div><button class="main" data-do="go">Закрыть</button>`,
+        new Proxy({}, { get: (_, z) => () => { api.close(); if (z !== 'go') { const n = z * ZONE + 1; choose(here() >= n && here() < n + ZONE ? here() : n); drive(picked); look(spot(picked)[1]); sweep(); } } }));
+    }
+    drawCart();
+    function drawCart(turn = 0) { // эмалевая тележка с едой, turn: поворот колёс
+      const c = cart.getContext('2d'), im = Art.image && Art.image('map/cart.png'); cart.width = cart.height = 176; c.setTransform(2, 0, 0, 2, 88, 0);
+      if (im) return c.drawImage(im, -44, -4, 88, 88);
+      const fade = (y0, y1, ...cols) => { const g = c.createLinearGradient(0, y0, 0, y1); cols.forEach((col, i) => g.addColorStop(i / (cols.length - 1), col)); return g; };
+      c.fillStyle = '#0004'; c.beginPath(); c.ellipse(0, 81, 34, 4, 0, 0, 7); c.fill();
+      mark(c, 'M-31 44L-38 21', INK, 11); mark(c, 'M-31 44L-38 21', '#f5a81c', 5); shape(c, ring(-38, 19, 5), '#ffd25a', 3.5);
+      for (const [k, x, y, z] of [[2, -29, 5, 36], [1, 0, 9, 34], [0, -16, 0, 40]]) c.drawImage(Art.sprite('tile:' + k, 80), x, y, z, z);
+      shape(c, 'M-35 38H35Q39 38 38 43L32 65Q31 70 25 70H-25Q-31 70-32 65L-38 43Q-39 38-35 38Z', fade(38, 70, '#ff7a55', '#e23a28', '#ab1f1c'), 4.5);
+      mark(c, 'M-29 49L-26 60', '#ffc2a6', 4);
+      shape(c, box(-39, 33, 78, 12, 6), fade(33, 45, '#fff8e2', '#fdf0d0', '#dfb981'), 4.5); mark(c, 'M-31 37.5H14', '#fff', 2.5);
+      c.drawImage(Art.sprite('icon:star', 48), -10.5, 46, 21, 21);
+      for (const x of [-20, 20]) {
+        shape(c, ring(x, 72, 9.5), fade(62, 82, '#8a5a3a', '#54301d'), 4.5);
+        c.save(); c.translate(x, 72); c.rotate(turn); mark(c, 'M-6 0H6M0-6V6', '#ffd25a', 2.5); c.restore();
+        shape(c, ring(x, 72, 3.2), '#ffd25a', 2.5);
+      }
+    }
+
+    view.addEventListener('scroll', sweep, { passive: true });
+    new ResizeObserver(size).observe(view);
+    $('m-back').onclick = () => { if (!locked()) { Sound.start(); Sound.play('click'); api.back(); } };
+    $('m-zone').onclick = () => { if (!locked()) { Sound.start(); Sound.play('click'); zones(); } };
+
+    return {
+      get on() { return on; },
+      // from: уровень, который только что пройден. Тележка едет от него к следующему.
+      // was: какой уровень переиграли, тележка уезжает от него.
+      open(from = 0, pick = 0, was = 0) {
+        on = true; el.classList.add('on'); world.style.height = total + 'px'; w = world.clientWidth; ride = null; sign = -1;
+        const goal = Math.min(save.level, last); reach = from && from < goal ? from : save.level;
+        for (const box of live.values()) box.remove(); live.clear();
+        const sum = Object.values(save.stars).reduce((a, b) => a + b, 0); $('m-stars').lastChild.textContent = sum; $('m-gift').textContent = Lang.t(`подарок через ${api.chest - sum % api.chest}`);
+        if (!star) { star = `url(${api.icon('icon:star', 48).toDataURL()})`; el.style.setProperty('--star', star); }
+        const start = reach < goal ? reach : pick || here();
+        choose(start); settle(reach < goal ? reach : was || start); look(spot(start)[1]); rest(); sweep();
+        if (reach === goal || !from) { if (stand !== start) drive(start); return; }
+        const pts = road(from, w), len = measure(pts);
+        ride = { pts, len, goal, t: -.55, ms: api.calm ? .01 : Math.max(1.1, len[len.length - 1] / 230), from, A: stop(from), moved: false };
+        plate.firstChild.disabled = true;
+      },
+      get cart() { return { stand, left, to: ride ? ride.goal : 0, x: ride ? ride.at.x : spot(stand)[0] * w }; }, // для проверок
+      close() { on = false; ride = null; el.classList.remove('on'); for (const box of live.values()) box.remove(); live.clear(); },
+      redraw() { for (const box of live.values()) box.remove(); live.clear(); drawCart(); sweep(); },
+      frame(dt) {
+        if (!ride) return;
+        ride.t += dt; if (ride.t < 0) return;
+        if (!ride.free && !ride.moved) { // впереди включается свет, пройденное логово сдаётся
+          ride.moved = true; reach = ride.goal; Sound.play(ride.from % PER ? 'swap' : 'rainbow');
+          for (const k of live.keys()) dress(k);
+          for (const [k, box] of live) if (k === Math.floor((ride.from - 1) / PER) || k === Math.floor((ride.goal - 1) / PER)) paint(k, box.querySelector('canvas'));
+        }
+        const k = Math.min(1, ride.t / ride.ms), e = k < .5 ? 2 * k * k : 1 - 2 * (1 - k) ** 2, { pts, len } = ride, d = e * len[len.length - 1];
+        let i = 1; while (i < len.length - 1 && len[i] < d) i++;
+        const s = (d - len[i - 1]) / (len[i] - len[i - 1] || 1), x = pts[i - 1][0] + (pts[i][0] - pts[i - 1][0]) * s, y = pts[i - 1][1] + (pts[i][1] - pts[i - 1][1]) * s;
+        const all = len[len.length - 1], a = Math.max(0, 1 - d / 45), b = Math.max(0, 1 - (all - d) / 45), A = ride.A, B = stop(ride.goal), dx = pts[i][0] - pts[i - 1][0];
+        if (Math.abs(dx) > .2) left = dx < 0; drawCart(d / 9.5); ride.at = { i, x, y, off: [A[0] * a + B[0] * b, A[1] * a + B[1] * b] };
+        park(x + A[0] * a + B[0] * b, y, left, Math.abs(Math.sin(ride.t * 16)) * 3 + A[1] * a + B[1] * b); if (!ride.free) look(y);
+        if (k === 1) { const n = ride.goal, free = ride.free; stand = n; ride = null; rest(); Sound.play('wood'); if (!free) choose(n); }
+      }
+    };
+  };
+})(self);
