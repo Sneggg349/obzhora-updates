@@ -1,0 +1,213 @@
+// Моя кухня: техника вместо списка улучшений и побеждённые боссы, которых зовут поварами.
+// Техника это прокачка из upgrades.js, повара из team.js. Картинка kitchen/<предмет>_<вид 0-3>.png из ready.json заменяет нарисованную.
+(function (root) {
+  const W = 360, H = 450, INK = '#3a1410';
+  // x, y: низ предмета, w, h: размер. Порядок рисования сзади вперёд.
+  const THINGS = {
+    f0: { name: 'Нож с доской', what: 'Урон помидоров', x: 172, y: 122, w: 57, h: 98, value: l => 10 + l },
+    f1: { name: 'Тёрка', what: 'Урон сыра', x: 238, y: 122, w: 60, h: 97, value: l => 10 + l },
+    f4: { name: 'Кофеварка', what: 'Лечение пончиков', x: 308, y: 122, w: 72, h: 93, value: l => 100 + l * 10 + '%' },
+    hp: { name: 'Холодильник', what: 'Здоровье', x: 57, y: 322, w: 97, h: 206, value: l => 100 + l * 5 },
+    pan: { name: 'Плита', what: 'Удар сковороды', x: 152, y: 322, w: 95, h: 134, value: l => 250 + l * 25 },
+    f2: { name: 'Кастрюля', what: 'Урон брокколи', x: 237, y: 322, w: 76, h: 151, value: l => 10 + l },
+    f3: { name: 'Гриль', what: 'Урон рыбок', x: 314, y: 322, w: 82, h: 150, value: l => 10 + l }
+  };
+  const LOOK = ['Старьё', 'Сталь', 'Эмаль', 'Золото'];
+  const TONE = [ // m, d: корпус и тень, a, b: ручки и детали
+    { m: '#b39a86', d: '#77604f', a: '#8a5a3a', b: '#5e3b26' }, { m: '#d5dfe2', d: '#8b9ca4', a: '#4d9fc0', b: '#2c6a86' },
+    { m: '#f4553d', d: '#a92b1f', a: '#fdf0d0', b: '#cfae78' }, { m: '#ffcf45', d: '#cf8310', a: '#c8362b', b: '#8c1f1c' }
+  ];
+  const HELP = {
+    crab: () => 'рубит целый ряд', wizard: () => 'превращает еду в усилялку', icecream: () => 'задерживает удар врага на ход', chili: n => `бьёт врага на ${n}`,
+    raccoon: n => `добавляет сковороде заряд ${n}`, toaster: n => `ослабляет следующий удар на ${n}%`, king: () => 'съедает целый вид еды', garlic: n => `лечит на ${n}`
+  };
+  const SPOT = [62, 142, 222, 302, 58, 138, 218, 298]; // восемь поваров в два ряда
+
+  root.KitchenHome = function (api) {
+    const { save, store } = api, $ = id => document.getElementById(id), { paint, P, circle, gloss } = Art.brush;
+    const el = $('home'), view = $('h-view'), cv = view.querySelector('canvas'), plate = $('h-plate'), taps = $('h-taps');
+    let on = false, sel = '', back = null, room = null, t = 0, w = 0, h = 0, k = 1, ox = 0, bits = [];
+    const cache = new Map(), pop = {};
+    const level = id => save.up[id] || 0, tier = id => Upgrades.tier(level(id)), cost = id => Upgrades.price(level(id));
+    const skill = id => (save.crew || {})[id] || 0, freeStars = () => api.stars() - (save.paid || 0), beaten = id => !!save.book[id];
+    const canBuy = () => Upgrades.ORDER.some(id => cost(id) <= save.coins);
+    const canHire = id => beaten(id) && !skill(id) && Team.CREW[id].stars <= freeStars(), canCall = () => Team.ORDER.some(canHire);
+    const at = i => { const low = Math.max(H, h / k) - 16; return [SPOT[i], i < 4 ? 322 + (low - 322) * .54 : low]; }, girth = () => Math.min(112, 78 * (Math.max(H, h / k) - 322) / 128); // на высоком экране повара крупнее
+    const mark = (c, d, color, width) => { c.strokeStyle = color; c.lineWidth = width; c.lineCap = c.lineJoin = 'round'; c.stroke(P(d)); };
+    const box = (x, y, bw, bh, r) => P(`M${x + r} ${y}h${bw - 2 * r}q${r} 0 ${r} ${r}v${bh - 2 * r}q0 ${r} ${-r} ${r}h${2 * r - bw}q${-r} 0 ${-r} ${-r}v${2 * r - bh}q0 ${-r} ${r} ${-r}z`);
+
+    // Предмет стоит на нуле, высота вверх. Свет слева сверху, контур у больших и мелких частей одной толщины.
+    const part = (c, x, y, bw, bh, r, m, d) => {
+      const p = box(x, y, bw, bh, r), g = c.createLinearGradient(x, y, x + bw * .8, y + bh); g.addColorStop(0, m); g.addColorStop(.45, m); g.addColorStop(1, d);
+      const big = Math.min(bw, bh) > 24; c.save(); c.clip(p); c.fillStyle = g; c.fill(p); c.lineJoin = 'round';
+      c.translate(big ? 3 : 1.6, big ? 3 : 1.6); c.strokeStyle = '#ffffff70'; c.lineWidth = big ? 6 : 3; c.stroke(p); c.translate(big ? -7 : -3.6, big ? -7 : -3.6); c.strokeStyle = '#2a0d0833'; c.lineWidth = big ? 8 : 4; c.stroke(p); c.restore();
+      c.strokeStyle = INK; c.lineWidth = big ? 3.6 : 2.6; c.stroke(p);
+    };
+    const food = (c, key, x, y, s, r = 0) => { c.save(); c.translate(x, y); c.rotate(r); c.drawImage(Art.sprite(key, s * 3), -s / 2, -s / 2, s, s); c.restore(); };
+    const worn = (c, x, y, s = 1) => { c.save(); c.translate(x, y); c.scale(s, s); c.rotate(-.3); c.fillStyle = '#e8d9b4'; c.fillRect(-12, -5, 24, 10); mark(c, 'M-12-5H12V5H-12Z', '#a08a5e', 1.5); c.restore(); }; // пластырь на старой технике
+    const badge = (c, x, y, s) => { c.save(); c.translate(x, y); c.scale(s, s); paint(c, P('M0-20L6-7L20-5L10 5L12 19L0 12L-12 19L-10 5L-20-5L-6-7Z'), '#fff3b8', '#f5a81c'); c.restore(); };
+    const DRAW = {
+      f0(c, T, n) {
+        part(c, -36, -44, 56, 44, 7, n === 3 ? '#e2a86a' : '#c98a52', '#85502a'); c.fillStyle = '#6b3d1f'; c.fill(circle(-27, -35, 3.5));
+        food(c, 'tile:0', -13, -19, 30);
+        c.save(); c.translate(24, -4); c.rotate(.16); paint(c, P('M-7-24H5V-58Q-9-52-9-34Z'), n ? '#eef4f5' : '#a8978a', n ? '#9fb0b7' : '#6d5a4c'); part(c, -7, -25, 13, 26, 4, n ? T.a : '#6b4a35', n ? T.b : '#3f2a1c'); c.restore();
+        if (!n) mark(c, 'M-20-43L-14-34L-19-28', '#5b341b', 2); if (n === 3) badge(c, -29, -10, .42);
+      },
+      f1(c, T, n) {
+        food(c, 'tile:1', 13, -13, 27, .1); paint(c, P('M-17-50H9L15 0H-23Z'), T.m, T.d); mark(c, 'M-12-52Q-12-64-4-64Q4-64 4-52', INK, 7.5); mark(c, 'M-12-52Q-12-64-4-64Q4-64 4-52', n ? T.a : '#8a5a3a', 3.5);
+        c.fillStyle = T.d; for (let y = 0; y < 4; y++) for (let x = 0; x < 3; x++) c.fill(circle(-11 + x * 7, -41 + y * 10, 2.1, 2.8));
+        if (!n) worn(c, -4, -9, .7); if (n === 3) badge(c, -4, -2, .4);
+      },
+      f4(c, T, n) {
+        part(c, -33, -74, 58, 74, 8, T.m, T.d); part(c, -26, -46, 44, 36, 4, '#4a2f28', '#2b1814'); part(c, -12, -52, 16, 11, 3, T.a, T.b);
+        paint(c, P('M-15-29H7V-17Q7-11 0-11H-8Q-15-11-15-17Z'), '#ffffff', '#c9d4d8'); mark(c, 'M8-26Q14-25 13-20Q12-16 7-16', '#8fa0a7', 2.5);
+        for (const [x, col] of [[-22, '#e5372b'], [-12, '#f5a81c']]) { c.fillStyle = col; c.fill(circle(x, -62, 3.6)); }
+        food(c, 'tile:4', 24, -12, 25); if (!n) worn(c, 11, -66, .75); if (n === 3) badge(c, 12, -63, .45);
+      },
+      hp(c, T, n) {
+        for (const x of [-36, 26]) part(c, x, -8, 12, 8, 2, '#4a3a36', '#2b1f1d');
+        part(c, -47, -200, 94, 194, 14, T.m, T.d); mark(c, 'M-45-134H45', INK, 4); mark(c, 'M-43-130H43', '#fff6', 2);
+        part(c, 26, -184, 9, 38, 4, T.a, T.b); part(c, 26, -122, 9, 54, 4, T.a, T.b);
+        if (!n) { worn(c, -18, -60); worn(c, 4, -166, .8); mark(c, 'M-34-24L-24-34L-30-44', '#5e4a3c', 2.5); }
+        if (n === 1) { part(c, -34, -116, 26, 30, 2, '#fdf0d0', '#d8bd94'); mark(c, 'M-29-107H-14M-29-100H-17M-29-93H-14', '#7a4f38', 2); }
+        if (n >= 2) { food(c, 'icon:heart', -24, -100, 26); food(c, 'tile:2', -26, -164, 22); food(c, 'tile:0', -2, -156, 18, .3); }
+        if (n === 3) badge(c, -4, -172, .75);
+      },
+      pan(c, T, n) {
+        for (const x of [-36, 26]) part(c, x, -7, 10, 7, 2, '#4a3a36', '#2b1f1d');
+        part(c, -43, -96, 86, 90, 8, T.m, T.d); part(c, -46, -101, 92, 10, 4, '#4c4650', '#2b2530');
+        part(c, -31, -64, 62, 42, 6, '#5a1a12', '#2e0d09'); const g = c.createRadialGradient(0, -34, 2, 0, -34, 32); g.addColorStop(0, '#ffb648'); g.addColorStop(1, '#ff6a1c00'); c.fillStyle = g; c.fillRect(-27, -60, 54, 34);
+        mark(c, 'M-24-71H24', INK, 6.5); mark(c, 'M-24-71H24', T.a, 3); for (const x of [-30, -11, 11, 30]) { c.fillStyle = INK; c.fill(circle(x, -83, 5.6)); c.fillStyle = T.a; c.fill(circle(x, -83, 3.6)); }
+        part(c, 24, -114, 26, 7, 3, T.a, T.b); paint(c, P('M-34-116H28Q26-101 14-101H-20Q-32-101-34-116Z'), n ? '#6b787e' : '#6b5446', n ? '#343d41' : '#38281f'); // сковорода
+        c.fillStyle = '#fff'; c.fill(circle(-6, -117, 17, 4.5)); c.fillStyle = '#ffc22e'; c.fill(circle(-5, -119, 6.5, 3.6));
+        if (!n) { worn(c, 28, -16, .8); mark(c, 'M-24-52L-14-44L-18-34', '#c98a6a', 2); } if (n === 3) badge(c, 0, -13, .5);
+      },
+      f2(c, T, n) {
+        part(c, -30, -88, 60, 88, 5, '#b86a33', '#7a4018'); part(c, -33, -93, 66, 9, 3, '#d99a5c', '#94501f'); part(c, -23, -74, 46, 62, 4, '#c97a3c', '#8a481d'); c.fillStyle = '#ffd98a'; c.fill(circle(15, -43, 3.6));
+        food(c, 'tile:2', -9, -131, 24, -.3); food(c, 'tile:2', 10, -130, 22, .3);
+        part(c, -33, -117, 66, 7, 3, T.a, T.b); part(c, -25, -127, 50, 34, 7, T.m, T.d); if (!n) worn(c, 6, -108, .7); if (n === 3) badge(c, 0, -109, .5);
+      },
+      f3(c, T, n) {
+        mark(c, 'M-20-46L-30-3M20-46L30-3M0-44V-3', INK, 8); mark(c, 'M-20-46L-30-3M20-46L30-3M0-44V-3', '#8f8079', 4); if (n) mark(c, 'M-26-20H26', '#6d5f59', 4);
+        paint(c, P('M-39-80H39Q36-42 0-40Q-36-42-39-80Z'), T.m, T.d); part(c, -41, -87, 82, 9, 4, '#4c4650', '#2b2530');
+        food(c, 'tile:3', -14, -95, 34, -.1); food(c, 'tile:3', 16, -94, 30, .15); part(c, 33, -72, 12, 7, 3, T.a, T.b);
+        if (!n) worn(c, -10, -62, .8); if (n === 3) badge(c, 0, -60, .55);
+      }
+    };
+    function sprite(id, n) { // предмет с запасом по краям, вдвое крупнее сцены
+      const key = id + n; if (cache.has(key)) return cache.get(key);
+      const q = Math.min(3, k * Fit.dpr()), T = THINGS[id], c0 = document.createElement('canvas'), pad = 24; c0.width = Math.ceil((T.w + pad * 2) * q); c0.height = Math.ceil((T.h + pad * 2) * q);
+      const c = c0.getContext('2d'), im = Art.image(`kitchen/${id}_${n}.png`); c.scale(q, q); c.translate(T.w / 2 + pad, T.h + pad);
+      if (im) { const s = Math.min(T.w / im.width, T.h / im.height); c.drawImage(im, -im.width * s / 2, -im.height * s, im.width * s, im.height * s); } else DRAW[id](c, TONE[n], n);
+      const out = { cv: c0, w: T.w + pad * 2, h: T.h + pad * 2, low: T.h + pad }; cache.set(key, out); return out;
+    }
+    function cook(id) { // нанятый в цвете, побеждённый тёмный с синевой, остальные силуэтом
+      const state = skill(id) ? 2 : beaten(id) ? 1 : 0, key = id + ':' + state; if (cache.has(key)) return cache.get(key);
+      const cv = document.createElement('canvas'), c = cv.getContext('2d'); cv.width = cv.height = 220; c.translate(110, 212); c.scale(.88, .88);
+      Art.monster(c, id, { t: 1, hit: 0, attack: 0, hp: 1, lookX: 0, lookY: .3, alpha: 1 });
+      if (state < 2) { c.setTransform(1, 0, 0, 1, 0, 0); c.globalCompositeOperation = 'source-atop'; c.fillStyle = state ? '#1b0d2a99' : '#2a1626'; c.fillRect(0, 0, 220, 220); }
+      cache.set(key, cv); return cv;
+    }
+
+    // ---------- комната ----------
+    function backdrop(q) {
+      const c0 = document.createElement('canvas'); c0.width = cv.width; c0.height = cv.height; const c = c0.getContext('2d');
+      c.scale(q, q); c.translate(ox, 0); c.scale(k, k); const x0 = -ox / k, x1 = x0 + w / k, bottom = h / k, im = Art.image('kitchen/room.jpg');
+      if (im) { // плинтус картинки, 66% её высоты, встаёт на линию пола
+        const s = Math.max((x1 - x0) / im.width, 318 / (im.height * .66), (bottom - 318) / (im.height * .34)); c.drawImage(im, (x0 + x1 - im.width * s) / 2, 318 - im.height * .66 * s, im.width * s, im.height * s);
+        c.fillStyle = '#0003'; c.fillRect(124, 134, x1 - 124, 8); part(c, 124, 122, x1 - 124 + 12, 13, 3, '#c97a3c', '#8a481d'); return c0;
+      }
+      const wall = c.createLinearGradient(0, 0, 0, 322); wall.addColorStop(0, '#1b6a64'); wall.addColorStop(1, '#2a8a7e'); c.fillStyle = wall; c.fillRect(x0, 0, x1 - x0, 330);
+      for (let y = 330, r = 0; y > -32; y -= 32, r++) for (let x = Math.floor(x0 / 60) * 60 - (r % 2) * 30; x < x1; x += 60) { c.fillStyle = (r * 7 + x) % 4 ? '#ffffff0b' : '#ffffff18'; c.fill(box(x + 1.5, y - 30.5, 57, 29, 4)); }
+      const warm = c.createRadialGradient(236, 60, 10, 236, 60, 240); warm.addColorStop(0, '#ffdc9a66'); warm.addColorStop(1, '#ffdc9a00'); c.fillStyle = warm; c.fillRect(x0, 0, x1 - x0, 330);
+      c.fillStyle = '#0003'; c.fillRect(124, 134, x1 - 124, 8); part(c, 124, 122, x1 - 124 + 12, 13, 3, '#c97a3c', '#8a481d'); // полка
+      const floor = c.createLinearGradient(0, 316, 0, bottom); floor.addColorStop(0, '#8a4a24'); floor.addColorStop(1, '#5e2c14'); c.fillStyle = floor; c.fillRect(x0, 316, x1 - x0, bottom - 316);
+      for (let i = -9; i < 10; i++) mark(c, `M${180 + i * 42} 316L${180 + i * 74} ${bottom + 4}`, '#3a14102e', 2.5); for (const y of [340, 374, 420, 480]) mark(c, `M${x0} ${y}H${x1}`, '#3a141022', 2.5);
+      mark(c, `M${x0 - 5} 316H${x1 + 5}`, INK, 4); return c0;
+    }
+    function star(x, y, n) { for (let i = 0; i < n; i++) { const a = Math.random() * 6.28, v = 50 + Math.random() * 130; bits.push({ x, y, vx: Math.cos(a) * v, vy: Math.sin(a) * v - 60, t: 0, s: 8 + Math.random() * 9, r: Math.random() * 6 }); } }
+    function draw(dt) {
+      const nw = view.clientWidth, nh = view.clientHeight, q = Fit.dpr(); if (!nw || !nh) return;
+      if (nw !== w || nh !== h || !room) { w = nw; h = nh; k = Math.min(w / W, h / H); ox = (w - W * k) / 2; cv.width = Math.round(w * q); cv.height = Math.round(h * q); cache.clear(); room = backdrop(q); place(); }
+      t += dt; const c = cv.getContext('2d'), still = api.calm; c.setTransform(1, 0, 0, 1, 0, 0); c.drawImage(room, 0, 0); c.setTransform(q * k, 0, 0, q * k, ox * q, 0);
+      const plaque = (x, y, text, hot) => { c.font = '700 14px Text, sans-serif'; c.textAlign = 'center'; c.textBaseline = 'middle'; const bw = Math.max(30, c.measureText(text).width + 16); Art.nine(c, hot ? 'mustard' : 'enamel', x - bw / 2, y - 12, bw, 24, 9); c.fillStyle = INK; c.fillText(text, x, y); };
+      const glow = (x, y, r) => { const g = c.createRadialGradient(x, y, 4, x, y, r); g.addColorStop(0, '#ffe9a8aa'); g.addColorStop(1, '#ffe9a800'); c.fillStyle = g; c.fillRect(x - r, y - r, r * 2, r * 2); };
+      for (const id in THINGS) {
+        const T = THINGS[id], s = sprite(id, tier(id)), p = pop[id] = Math.max(0, (pop[id] || 0) - dt * 2.2), z = still ? 1 : 1 + .16 * Math.sin(p * 9) * p;
+        if (sel === id) glow(T.x, T.y - T.h / 2, Math.max(T.w, T.h) * .8);
+        c.save(); c.translate(T.x, T.y); c.scale(z, 2 - z); c.drawImage(s.cv, -s.w / 2, -s.low, s.w, s.h); c.restore();
+      }
+      c.drawImage(Art.sprite('icon:chest', Math.round(44 * k * q)), 42, 72, 44, 44); if (sel === 'chest') glow(64, 94, 40);
+      if (!still) for (const [x, y, o] of [[168, 194, 0], [174, 192, 1.3], [303, 84, .6], [316, 228, 2]]) { const a = (t * .45 + o) % 1; c.globalAlpha = .28 * Math.sin(a * Math.PI); c.fillStyle = '#fff'; c.fill(circle(x + Math.sin((a + o) * 6) * 5, y - a * 34, 4 + a * 7)); c.globalAlpha = 1; } // пар
+      Team.ORDER.forEach((id, i) => {
+        const [x, y] = at(i), now = save.pal === id, size = girth() * (now ? 1.14 : 1), br = skill(id) && !still ? 1 + .02 * Math.sin(t * 2.6 + i) : 1, p = pop[id] = Math.max(0, (pop[id] || 0) - dt * 2.2), up = still ? 0 : Math.abs(Math.sin(p * 9)) * p * 26;
+        c.fillStyle = '#0004'; c.beginPath(); c.ellipse(x, y, size * .36, 5, 0, 0, 7); c.fill();
+        if (sel === id) glow(x, y - size * .42, size * .62);
+        c.drawImage(cook(id), x - size / br / 2, y - size * br * .96 - up, size / br, size * br);
+      });
+      for (const id in THINGS) { const T = THINGS[id], l = level(id); plaque(T.x, T.y + (T.y < 200 ? 7 : -1), cost(id) <= save.coins ? l + ' +' : l, cost(id) <= save.coins); }
+      plaque(64, 118, '+' + api.chest.coins, api.chest.left() > 0);
+      Team.ORDER.forEach((id, i) => { const [x, y] = at(i), n = skill(id); if (n) plaque(x, y + 3, save.pal === id ? n + ' ★' : n, save.pal === id); else if (canHire(id)) plaque(x, y + 3, '★ ' + Team.CREW[id].stars, true); });
+      bits = bits.filter(b => (b.t += dt) < .8); for (const b of bits) { b.vy += 320 * dt; b.x += b.vx * dt; b.y += b.vy * dt; c.globalAlpha = Math.min(1, (0.8 - b.t) * 3); c.save(); c.translate(b.x, b.y); c.rotate(b.r + b.t * 6); c.drawImage(Art.sprite('icon:star', 32), -b.s / 2, -b.s / 2, b.s, b.s); c.restore(); } c.globalAlpha = 1;
+    }
+    function place() { // невидимые кнопки поверх нарисованного
+      const one = (id, name, x, y, bw, bh) => { const b = document.createElement('button'); b.setAttribute('aria-label', Lang.t(name)); b.style.cssText = `left:${ox + (x - bw / 2) * k}px;top:${(y - bh) * k}px;width:${bw * k}px;height:${bh * k}px`; b.onclick = () => { Sound.start(); Sound.play('click'); pick(id); }; taps.append(b); };
+      taps.textContent = '';
+      for (const id in THINGS) { const T = THINGS[id]; one(id, T.name, T.x, T.y + 14, Math.max(64, T.w), id === 'hp' ? 200 : T.h + 14); }
+      one('chest', 'Сундук с монетами', 64, 124, 100, 60);
+      Team.ORDER.forEach((id, i) => one(id, Art.NAMES[id], at(i)[0], at(i)[1] + 10, 78, girth() * .74));
+    }
+
+    // ---------- табличка снизу ----------
+    const plain = n => String(n).replace(/\B(?=(\d{3})+$)/g, '\u00a0');
+    const REWARD = ['', 'сковорода начинает бой заряженной на четверть', 'сковорода начинает бой заряженной наполовину', 'сковорода заряжена наполовину, а на поле уже лежит бомба'];
+    function show() {
+      $('h-coins').lastChild.textContent = plain(save.coins); $('h-stars').lastChild.textContent = freeStars();
+      let html = '', acts = {}, pic = null;
+      if (THINGS[sel]) {
+        const T = THINGS[sel], l = level(sel), n = tier(sel), top = l >= Upgrades.MAX, next = Upgrades.TIERS[n + 1];
+        pic = () => { const s = sprite(sel, n), c0 = document.createElement('canvas'), c = c0.getContext('2d'), z = 144 / Math.max(s.w - 30, s.h - 30); c0.width = c0.height = 144; c.drawImage(s.cv, 72 - s.w * z / 2, 72 - s.h * z / 2, s.w * z, s.h * z); return c0; };
+        html = `<div><b>${T.name}</b><p><span>${LOOK[n]}</span> · <span>${top ? 'лучше не бывает' : `новый вид на ${next}-м уровне`}</span></p><p class="gain"><span>${T.what}</span> <strong>${T.value(l)}${top ? '' : ' → ' + T.value(l + 1)}</strong></p></div>`
+          + (top ? '' : `<button class="main" data-do="buy" data-icon="icon:coin" ${cost(sel) > save.coins ? 'disabled' : ''}><span>Улучшить</span><span>${plain(cost(sel))}</span></button>`);
+        acts.buy = () => {
+          if (cost(sel) > save.coins) return;
+          const was = tier(sel), kit = Upgrades.kit(save.up); save.coins -= cost(sel); save.up[sel] = level(sel) + 1; store(); pop[sel] = 1; api.buzz(15);
+          const fresh = tier(sel) > was; Sound.play(fresh ? 'rainbow' : 'ready'); star(T.x, T.y - T.h / 2, fresh ? 26 : 9);
+          if (Upgrades.kit(save.up) > kit) api.toast('Набор собран: ' + REWARD[kit + 1], 5000);
+          show();
+        };
+      } else if (Team.CREW[sel]) {
+        const l = skill(sel), c = Team.CREW[sel], p = Team.gear(sel, l || 1), q = l && l < Team.MAX && Team.gear(sel, l + 1), home = api.levels.find(x => x.enemy.kind === sel).n;
+        pic = () => { const f = document.createElement('canvas'); f.width = f.height = 144; f.getContext('2d').drawImage(cook(sel), 0, 0, 144, 144); return f; };
+        const now = save.pal === sel;
+        html = `<div><b>${Art.NAMES[sel]}</b><p>${`Раз в ${p.every} ходов ${HELP[sel](p.n)}`}</p>${q ? `<p class="gain"><span>Дальше</span> <strong>${q.n !== p.n ? p.n + ' → ' + q.n : ''}</strong>${q.every !== p.every ? `<span>раз в ${q.every} ходов</span>` : ''}</p>` : ''}</div>`
+          + (!beaten(sel) ? `<p class="wait">Сначала победи его на уровне ${home}</p>` : !l ? `<button class="main" data-do="hire" data-icon="icon:star" ${canHire(sel) ? '' : 'disabled'}><span>Позвать</span><span>${c.stars}</span></button>`
+            : `<div class="two"><button class="${now ? 'here' : 'main'}" data-do="take">${now ? 'Идёт с тобой' : 'Взять в бой'}</button>${q ? `<button data-do="teach" data-icon="icon:coin" ${Team.price(l) > save.coins ? 'disabled' : ''}><span>Обучить</span><span>${plain(Team.price(l))}</span></button>` : '<button disabled>Всему научен</button>'}</div>`);
+        const cheer = () => { pop[sel] = 1; const [x, y] = at(Team.ORDER.indexOf(sel)); star(x, y - 40, 18); api.buzz(15); };
+        acts.hire = () => { if (!canHire(sel)) return; save.paid = (save.paid || 0) + c.stars; (save.crew = save.crew || {})[sel] = 1; save.pal = sel; store(); Sound.play('rainbow'); cheer(); show(); };
+        acts.take = () => { save.pal = now ? '' : sel; store(); Sound.play('ready'); if (!now) cheer(); show(); };
+        acts.teach = () => { if (Team.price(l) > save.coins) return; save.coins -= Team.price(l); save.crew[sel] = l + 1; store(); Sound.play('ready'); cheer(); show(); };
+      } else if (sel === 'chest') {
+        const n = api.chest.left(); pic = () => api.icon('icon:chest', 144);
+        html = `<div><b>Сундук с монетами</b><p>${n ? 'Сегодня ещё ' + n : 'Приходи завтра'}</p></div><button class="main" data-do="chest" data-icon="icon:coin" ${n ? '' : 'disabled'}><span>Открыть</span><span>+${api.chest.coins}</span></button>`;
+        acts.chest = () => api.chest.open(() => { star(64, 94, 14); show(); });
+      } else {
+        const kit = Upgrades.kit(save.up), need = Upgrades.TIERS[kit + 1], done = Upgrades.ORDER.filter(id => level(id) >= need).length;
+        html = `<div class="wide"><b>${kit < 3 ? 'Собери набор техники' : 'Полный набор собран'}</b><p>${kit < 3 ? `Всё до ${need}-го уровня: ${REWARD[kit + 1]}` : REWARD[3][0].toUpperCase() + REWARD[3].slice(1)}</p>${kit < 3 ? `<p class="gain"><span>Готово</span> <strong>${done} / ${Upgrades.ORDER.length}</strong></p>` : ''}<p class="soft">Нажми на технику или на повара</p></div>`;
+      }
+      plate.innerHTML = Lang.html(html); if (pic) { const p = pic(); p.className = 'pic'; plate.prepend(p); }
+      plate.querySelectorAll('[data-icon]').forEach(e => e.lastElementChild.prepend(api.icon(e.dataset.icon)));
+      plate.querySelectorAll('[data-do]').forEach(b => { b.onclick = () => { Sound.start(); Sound.play('click'); acts[b.dataset.do](); }; });
+    }
+    function pick(id) { sel = sel === id ? '' : id; pop[id] = .5; show(); }
+    $('h-back').onclick = () => { Sound.start(); Sound.play('click'); const go = back; api.shut(); (go || (() => {}))(); };
+    return {
+      get on() { return on; }, canBuy, canCall, canHire, pick,
+      open(then, id = '') { on = true; back = then; sel = id; el.classList.add('on'); room = null; $('h-coins').firstChild.replaceWith(api.icon('icon:coin')); $('h-stars').firstChild.replaceWith(api.icon('icon:star')); show(); draw(0); },
+      close() { on = false; el.classList.remove('on'); cache.clear(); room = null; cv.width = 0; },
+      redraw() { room = null; cache.clear(); if (on) show(); },
+      frame: draw
+    };
+  };
+  root.HELPER = HELP;
+})(self);
