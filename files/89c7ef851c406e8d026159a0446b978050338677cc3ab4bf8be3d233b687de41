@@ -1,0 +1,805 @@
+// Правила игры. Ни DOM, ни графики: этот же файл гоняет бот в tools/balance.js.
+(function (root) {
+  'use strict';
+
+  const W = 8, H = 8;
+  const ROCKET_H = 'rocketH', ROCKET_V = 'rocketV', BOMB = 'bomb', RAINBOW = 'rainbow';
+  const HEAL = 4;          // пончик лечит, а не бьёт
+  const TILE_DAMAGE = 10;
+  const LAUNCH = 80;       // усилялка, которой нечего взрывать, вылетает в монстра
+  // Способности боссов: ходы, урон и количества. Описание в docs/BOSSES.md.
+  const POISON = { turns: 3, dmg: 4 }, FUSE = { turns: 4, dmg: 12, add: 2, max: 3 }, FREEZE = 4, HEAL_LOCK = 2, REGEN = .05;
+  const DUD = 5;           // пустой попкорн: складывается в тройки, но не бьёт
+  const CHEESE = 3, POPCORN = 5, FOG = { w: 5, h: 4, turns: 2 }, TANGLE = 6, MUSTARD = 7, WEB = 14, GRIP = 2, HEAT = 5, REBORN = .35;
+  const COLD = { add: 3, max: 6, hp: .08 }, DRAIN = .002; // отдать еду: урон в долях HP; вампир: доля HP за единицу урона
+  const TEASE = { turns: 2, weak: .25 }, THICK = { start: 3, add: 2, k: .2 }, DODGE = 3, CURSE = { turns: 3, dmg: 2, max: 8 }, LID = 2, INK = { n: 8, turns: 2 }, PRANK = 6;
+  const MINION = { add: 2, max: 4, dmg: 2 }, MELON = { turns: 5, dmg: 25, max: 2 }, SPIKE = { from: 250, dmg: 6 }, THIRST = .01, SIP = .04, CROWD = [1, .7, .5], RAGE = [1, .75, .6];
+  const RULES = ['blast', 'chain', 'sweet']; // джинн: бьют взрывы, бьют цепочки, бьют пончики
+  const isRocket = s => s === ROCKET_H || s === ROCKET_V;
+
+  function makeRng(seed) {
+    let a = seed >>> 0;
+    return () => {
+      a = (a + 0x6D2B79F5) | 0;
+      let t = Math.imul(a ^ (a >>> 15), 1 | a);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+
+  class Game {
+    // level: { colors, heroHp, boxes:[{x,y,hp}], enemy:{ kind, hp, dmg, every, weak, boxes, powers:[], trait }, seed }
+    // powers: способности из docs/BOSSES.md, trait: то же самое одной строкой у обычных монстров
+    // up: прокачка игрока из upgrades.js, { f0..f4, pan, hp } в уровнях
+    constructor(level, seed, up = {}) {
+      this.level = level;
+      this.up = up;
+      this.mods = up.mods || {}; // усиления забега из run.js
+      this.sips = 0;
+      this.crumbs = 0; // дробная часть лечения, копится до целого
+      this.rng = makeRng(seed ?? level.seed ?? 1);
+      this.nextId = 1;
+      this.cells = new Array(W * H).fill(null);
+      this.heroMax = this.heroHp = level.heroHp + 5 * (up.hp || 0);
+      this.enemyMax = this.enemyHp = level.enemy.hp;
+      this.weak = level.enemy.weak;
+      this.powers = [...new Set([...(level.enemy.powers || []), level.enemy.trait].filter(Boolean))];
+      this.timer = this.every = level.enemy.every;
+      this.shield = this.raging = false;
+      this.healLock = this.poison = 0; // сколько ходов осталось
+      this.turns = 0;
+      this.web = [];           // клетки поля под паутиной
+      this.fog = null;         // { x, y, w, h, turns }
+      this.grip = this.heat = this.phase = this.coldHp = 0;
+      this.risen = false;
+      this.tease = this.stage = this.tier = 0;
+      this.thick = this.has('thick') ? THICK.start : 0;
+      this.dodge = this.has('dodge') ? DODGE : 0;
+      this.rule = '';
+      this.curse = this.lid = null; // { c, turns } и { y, turns }
+      this.score = 0;
+      this.charge = 0;
+      this.chargeMax = [40, 30, 22][this.mods.charge || 0];
+      this.timer += this.mods.slow || 0;
+      for (const b of level.boxes || []) this.cells[this.at(b.x, b.y)] = { id: this.nextId++, t: 'box', hp: b.hp };
+      this.fillFresh();
+      for (const i of this.pickPlain(this.mods.start || 0)) this.cells[i].sp = [ROCKET_H, ROCKET_V, BOMB][this.int(3)];
+    }
+
+    // Урон одной фишки вида c и удар сковородой с учётом прокачки.
+    bite(c) { return TILE_DAMAGE + (c >= 0 && c !== HEAL && this.up['f' + c] || 0); }
+    get panDamage() { return 250 + 25 * (this.up.pan || 0); }
+
+    int(n) { return Math.floor(this.rng() * n); }
+    at(x, y) { return y * W + x; }
+    inside(x, y) { return x >= 0 && y >= 0 && x < W && y < H; }
+    tile(c, sp) { return { id: this.nextId++, t: 'tile', c, sp: sp || null }; }
+    isTile(i) { const c = this.cells[i]; return !!c && c.t === 'tile'; }
+
+    // Обычная фишка, на которой ничего не лежит.
+    isClean(c) { return !!c && c.t === 'tile' && !c.sp && c.c !== DUD && !c.ice && !c.fuse && !c.glue && !c.tangle && !c.mustard && !c.ink; }
+    wipe(c) { for (const k of ['ice', 'fuse', 'glue', 'tangle', 'mustard', 'ink']) delete c[k]; }
+    near(i) {
+      const x = i % W, y = (i / W) | 0, out = [];
+      for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) if (this.inside(x + dx, y + dy)) out.push(this.at(x + dx, y + dy));
+      return out;
+    }
+    get barrel() { return this.cells.some(c => c && c.barrel); }
+
+    // Сыр держит, пока обе фишки рядом.
+    snapGlue() {
+      const at = {};
+      this.cells.forEach((c, i) => { if (c && c.glue) (at[c.glue] = at[c.glue] || []).push(i); });
+      for (const k in at) if (at[k].length < 2 || !this.near(at[k][0]).includes(at[k][1])) for (const i of at[k]) delete this.cells[i].glue;
+    }
+
+    // Холодильник отдаёт проглоченное, когда получил достаточно урона.
+    release() {
+      if (this.coldHp > 0) return null;
+      const out = [];
+      this.cells.forEach((c, i) => { if (c && c.cold) { this.cells[i] = { ...c.keep }; out.push({ i, id: c.id }); } });
+      return out.length ? out : null;
+    }
+
+    // Курица-гриль оживает один раз. Вызывать, когда каскад закончился, а HP монстра на нуле.
+    rise() {
+      if (!this.won || this.risen || !this.has('reborn')) return 0;
+      this.risen = true;
+      return (this.enemyHp = Math.round(this.enemyMax * REBORN));
+    }
+
+    // Торт из трёх ярусов: удар не пробивает ниже текущего.
+    get floor() { return this.has('tiers') ? Math.round(this.enemyMax * (2 - this.tier) / 3) : 0; }
+
+    // Поле без готовых троек и хотя бы с одним ходом.
+    fillFresh() {
+      for (let tries = 0; tries < 200; tries++) {
+        for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+          const i = this.at(x, y);
+          if (this.cells[i] && this.cells[i].t === 'box') continue;
+          let c, guard = 0;
+          do { c = this.int(this.level.colors); } while (guard++ < 30 && (
+            (x > 1 && this.colorAt(x - 1, y) === c && this.colorAt(x - 2, y) === c) ||
+            (y > 1 && this.colorAt(x, y - 1) === c && this.colorAt(x, y - 2) === c)));
+          this.cells[i] = this.tile(c);
+        }
+        if (!this.findGroups().length && this.allMoves().length) return;
+      }
+    }
+
+    colorAt(x, y) {
+      if (!this.inside(x, y)) return -1;
+      const c = this.cells[this.at(x, y)];
+      return c && c.t === 'tile' && c.sp !== RAINBOW ? c.c : -1;
+    }
+
+    findGroups() {
+      const runs = [];
+      const scan = (len, lines, cell, dir) => {
+        for (let l = 0; l < lines; l++) {
+          let start = 0;
+          while (start < len) {
+            const [sx, sy] = cell(l, start), c = this.colorAt(sx, sy);
+            let end = start + 1;
+            while (end < len && c >= 0 && this.colorAt(...cell(l, end)) === c) end++;
+            if (c >= 0 && end - start >= 3) {
+              const cells = [];
+              for (let k = start; k < end; k++) cells.push(this.at(...cell(l, k)));
+              runs.push({ c, dir, cells });
+            }
+            start = end;
+          }
+        }
+      };
+      scan(W, H, (l, k) => [k, l], 'h');
+      scan(H, W, (l, k) => [l, k], 'v');
+      const groups = [];
+      for (const r of runs) {
+        const g = { c: r.c, cells: new Set(r.cells), runs: [r] };
+        for (let k = groups.length - 1; k >= 0; k--) {
+          const o = groups[k];
+          if (o.c === g.c && [...o.cells].some(i => g.cells.has(i))) {
+            o.cells.forEach(i => g.cells.add(i));
+            g.runs.push(...o.runs);
+            groups.splice(k, 1);
+          }
+        }
+        groups.push(g);
+      }
+      return groups;
+    }
+
+    rewardFor(g, swapped) {
+      const longest = g.runs.reduce((a, r) => (r.cells.length > a.cells.length ? r : a));
+      const h = g.runs.find(r => r.dir === 'h'), v = g.runs.find(r => r.dir === 'v');
+      let sp = null;
+      if (longest.cells.length >= 5) sp = RAINBOW;
+      else if (h && v) sp = BOMB;
+      else if (longest.cells.length === 4) sp = longest.dir === 'h' ? ROCKET_V : ROCKET_H;
+      if (!sp) return null;
+      let at = (swapped || []).find(i => g.cells.has(i));
+      if (at === undefined && sp === BOMB) at = h.cells.find(i => v.cells.includes(i));
+      if (at === undefined) at = longest.cells[longest.cells.length >> 1];
+      return { i: at, sp, c: g.c === DUD ? this.int(4) : g.c };
+    }
+
+    area(kind, i) {
+      const cx = i % W, cy = (i / W) | 0, out = [];
+      const add = (x, y) => { if (this.inside(x, y)) out.push(this.at(x, y)); };
+      const row = y => { for (let x = 0; x < W; x++) add(x, y); };
+      const col = x => { for (let y = 0; y < H; y++) add(x, y); };
+      const square = r => { for (let y = cy - r; y <= cy + r; y++) for (let x = cx - r; x <= cx + r; x++) add(x, y); };
+      if (kind === ROCKET_H) row(cy);
+      else if (kind === ROCKET_V) col(cx);
+      else if (kind === BOMB) square(1);
+      else if (kind === 'cross') { row(cy); col(cx); }
+      else if (kind === 'bigCross') for (let d = -1; d <= 1; d++) { row(cy + d); col(cx + d); }
+      else if (kind === 'megaBomb') square(2);
+      else if (kind === 'all') for (let k = 0; k < W * H; k++) out.push(k);
+      return [...new Set(out)];
+    }
+
+    commonColor() {
+      const n = {};
+      for (const c of this.cells) if (c && c.t === 'tile' && c.sp !== RAINBOW && c.c !== DUD) n[c.c] = (n[c.c] || 0) + 1;
+      return +(Object.keys(n).sort((a, b) => n[b] - n[a])[0] ?? 0);
+    }
+
+    // Одна волна: собранные группы + взрывы по цепочке. Меняет поле и возвращает, что показать.
+    clearWave(groups, blasts, swapped, opts) {
+      opts = opts || {};
+      const cleared = new Map(), boxHits = new Map(), shown = [], boomed = new Set(), launches = [], queue = blasts.slice();
+      const hit = (i, delay) => {
+        const c = this.cells[i];
+        if (!c) return;
+        if (c.t === 'box') { if (!c.cold && !boxHits.has(i)) boxHits.set(i, delay); return; }
+        if (cleared.has(i)) return;
+        cleared.set(i, { i, cell: c, delay });
+        if (c.sp && !(opts.inert && opts.inert.includes(i))) queue.push({ kind: c.sp, i, delay: delay + 1 });
+      };
+      const rewards = [], freed = new Set(), guard = this.barrel, touched = new Set();
+      for (const g of groups) {
+        const r = this.rewardFor(g, swapped);
+        if (r) rewards.push({ ...r, from: [...g.cells] });
+        for (const i of g.cells) {
+          hit(i, 0);
+          for (const j of this.near(i)) {
+            const c = this.cells[j];
+            touched.add(j);
+            if (c && c.t === 'box' && !c.cold && !boxHits.has(j)) boxHits.set(j, 0);
+            if (c && c.tangle) freed.add(j);
+          }
+        }
+      }
+      const fired = new Set();
+      while (queue.length) {
+        // В салюте усилялки срабатывают по времени и каждая один раз.
+        const b = opts.once ? queue.splice(queue.reduce((m, q, k) => ((q.delay || 0) < (queue[m].delay || 0) ? k : m), 0), 1)[0] : queue.shift(), delay = b.delay || 0;
+        if (opts.once) { if (fired.has(b.i)) continue; fired.add(b.i); }
+        let cells;
+        if (b.kind === RAINBOW) {
+          const color = b.color ?? this.commonColor();
+          cells = [];
+          this.cells.forEach((c, i) => { if (c && c.t === 'tile' && c.sp !== RAINBOW && c.c === color) cells.push(i); });
+          cells.push(b.i);
+        } else cells = this.area(b.kind, b.i);
+        const spent = cleared.get(b.i);
+        if (delay && spent && b.kind !== RAINBOW && !cells.some(i => { const c = this.cells[i]; return c && !c.cold && !cleared.has(i) && !boxHits.has(i); })) {
+          launches.push({ i: b.i, sp: b.kind, c: spent.cell.c, delay }); continue;
+        }
+        shown.push({ kind: b.kind, i: b.i, cells, delay });
+        // Леденец с усилялкой: превращённая еда взрывается по очереди, а не разом.
+        cells.forEach((i, k) => { hit(i, delay + (b.step && i !== b.i ? k * b.step : 0)); boomed.add(i); });
+      }
+      // Каждая следующая волна каскада бьёт на четверть сильнее.
+      const power = 1 + (.25 + (this.mods.chain || 0)) * (opts.combo || 0);
+      let dodged = false, cursed = 0;
+      if (this.dodge && !opts.combo && --this.dodge === 0) { dodged = true; this.dodge = DODGE; }
+      const thick = this.thick > 0, lifted = !!this.lid && shown.some(b => b.cells.some(i => ((i / W) | 0) === this.lid.y));
+      if (lifted) this.lid = null;
+      let damage = 0, heal = 0, weakHits = 0, blocked = 0, cured = false;
+      const broke = this.shield && shown.length > 0;
+      if (broke) this.shield = false;
+      const torn = this.web.filter(i => cleared.has(i) || touched.has(i));
+      if (torn.length) this.web = this.web.filter(i => !torn.includes(i));
+      for (const i of freed) if (!cleared.has(i)) delete this.cells[i].tangle;
+      for (const e of cleared.values()) {
+        this.cells[e.i] = null;
+        const color = e.cell.sp === RAINBOW ? -1 : e.cell.c;
+        if (this.curse && color === this.curse.c) cursed += CURSE.dmg;
+        if (color === HEAL && this.rule !== 'sweet') {
+          if (this.poison) { this.poison = 0; cured = true; }
+          if (this.healLock) { e.heal = e.damage = 0; e.blocked = true; blocked++; } else { e.heal = 1 + .1 * (this.up.f4 || 0); heal += e.heal; }
+          continue;
+        }
+        if (color === DUD || e.cell.mustard) { e.damage = 0; e.dud = true; continue; }
+        e.weak = color === this.weak;
+        e.damage = Math.round(this.bite(color) * (e.weak ? 2 + (this.mods.weak || 0) : 1) * (this.mods.blast && boomed.has(e.i) ? 1 + this.mods.blast : 1) * (this.shield ? .5 : 1) * (guard ? .5 : 1) * power * (dodged ? 0 : 1) * (thick ? THICK.k : 1) * (this.tease && !e.weak ? TEASE.weak : 1)
+          * (this.rule === 'blast' ? (boomed.has(e.i) ? 1.5 : .5) : this.rule === 'chain' ? (opts.combo ? 2 : .6) : this.rule === 'sweet' ? (color === HEAL ? 3 : .7) : 1));
+        damage += e.damage;
+        if (e.weak) weakHits++;
+      }
+      for (const l of launches) damage += l.damage = Math.round(LAUNCH / TILE_DAMAGE * this.bite(l.c) * power * (this.shield ? .5 : 1) * (guard ? .5 : 1) * (dodged ? 0 : 1) * (thick ? THICK.k : 1));
+      let sip = 0;
+      if (this.mods.leech) { this.sips += damage * this.mods.leech; sip = Math.floor(this.sips); this.sips -= sip; }
+      heal += this.crumbs + 1e-6; this.crumbs = heal % 1; heal = Math.floor(heal) + sip;
+      const boxes = [];
+      for (const [i, delay] of boxHits) {
+        const b = this.cells[i];
+        b.hp--;
+        if (b.hp <= 0) this.cells[i] = null;
+        boxes.push({ i, id: b.id, hp: b.hp, delay, barrel: !!b.barrel, minion: !!b.minion, melon: !!b.melon });
+      }
+      const created = [];
+      for (const r of rewards) {
+        if (this.cells[r.i]) continue;
+        const cell = this.tile(r.sp === RAINBOW ? -1 : r.c, r.sp);
+        this.cells[r.i] = cell;
+        created.push({ i: r.i, cell, from: r.from }); // from: еда, из которой слепилась усилялка
+      }
+      if (thick && damage) this.thick--;
+      this.enemyHp = Math.max(this.floor, this.enemyHp - damage);
+      this.heroHp = Math.min(this.heroMax, this.heroHp + heal);
+      // Проклятие и шипы больно колют, но сами не добивают.
+      cursed = Math.min(cursed, CURSE.max, this.heroHp - 1); this.heroHp -= cursed = Math.max(0, cursed);
+      const pricked = this.has('spikes') && damage >= SPIKE.from ? Math.max(0, Math.min(SPIKE.dmg, this.heroHp - 1)) : 0;
+      this.heroHp -= pricked;
+      this.charge = Math.min(this.chargeMax, this.charge + cleared.size);
+      this.snapGlue();
+      this.coldHp -= damage;
+      const thawed = this.release();
+      const points = (cleared.size * 10 + boxes.length * 20 + shown.length * 50 + launches.length * 100) * (1 + Math.min(9, opts.combo || 0));
+      this.score += points;
+      return { points, sip, torn, freed: [...freed].filter(i => !cleared.has(i)), guard, thawed, cleared: [...cleared.values()], boxes, blasts: shown, created, damage, heal, weakHits, broke, blocked, cured, launches, dodged, cursed, pricked, lifted, thick };
+    }
+
+    has(power) { return this.powers.includes(power); }
+
+    // Случайные n обычных фишек, на которых ничего не лежит.
+    pickPlain(n, fits = () => true) {
+      const free = [], out = [];
+      this.cells.forEach((c, i) => { if (this.isClean(c) && fits(c, i)) free.push(i); });
+      while (out.length < n && free.length) out.push(free.splice(this.int(free.length), 1)[0]);
+      return out;
+    }
+
+    // Новая фишка вместо пропавшей. Цвет такой, чтобы не сложилась тройка: занятых цветов не больше четырёх из пяти.
+    replaceTile(i) {
+      const colors = [0, 1, 2, 3].map(k => (k + this.int(4)) % 4);
+      for (const color of [...colors, 0, 1, 2, 3, HEAL]) { this.cells[i] = this.tile(color); if (!this.formsRun(i)) break; }
+      return this.cells[i];
+    }
+
+    // Конец хода: яд, огонь, ярость, потом таймер, удар и способности. Возвращает null, если ничего не случилось.
+    enemyTurn() {
+      if (this.won) return null;
+      this.turns++;
+      const act = {}, done = () => (Object.keys(act).length ? act : null);
+      const hurt = n => { this.heroHp = Math.max(0, this.heroHp - n); };
+      if (this.mods.forge && this.turns % 4 === 0) for (const i of this.pickPlain(this.mods.forge)) this.cells[i].sp = BOMB;
+      if (this.healLock) this.healLock--;
+      if (this.grip) this.grip--;
+      if (this.fog) this.fog = this.fog.turns > 1 ? { ...this.fog, turns: this.fog.turns - 1 } : null;
+      if (this.tease) this.tease--;
+      if (this.curse) this.curse = this.curse.turns > 1 ? { ...this.curse, turns: this.curse.turns - 1 } : null;
+      if (this.lid) this.lid = this.lid.turns > 1 ? { ...this.lid, turns: this.lid.turns - 1 } : null;
+      for (const c of this.cells) if (c && c.ink && --c.ink <= 0) delete c.ink;
+      const pack = this.cells.filter(c => c && c.minion).length;
+      if (pack) { act.bitten = pack * MINION.dmg; hurt(act.bitten); if (this.lost) return act; }
+      if (this.poison) {
+        this.poison--; hurt(POISON.dmg); act.poisoned = POISON.dmg;
+        if (this.lost) return act;
+      }
+      const burnt = [];
+      this.cells.forEach((c, i) => { if (c && (c.fuse && --c.fuse <= 0 || c.melon && --c.melon <= 0)) burnt.push(i); });
+      if (burnt.length) {
+        act.exploded = burnt.map(i => {
+          const { id, t } = this.cells[i], dmg = t === 'box' ? MELON.dmg : FUSE.dmg;
+          this.replaceTile(i); hurt(dmg);
+          return { i, id, dmg };
+        });
+        if (this.lost) return act;
+      }
+      // Босс злится дважды, обычный монстр один раз.
+      if (this.has('rage') && this.enemyHp <= this.enemyMax * ((this.level.boss ? [.75, .35] : [.5])[+this.raging] || 0)) {
+        this.raging = this.raging ? 2 : true; act.raged = true;
+        this.every = Math.max(1, this.every - 1); // уже начатый отсчёт не трогаем
+      }
+      if (this.has('trio')) {
+        const phase = Math.min(2, Math.floor((1 - this.enemyHp / this.enemyMax) * 3));
+        if (phase > this.phase) { this.phase = phase; act.egg = phase + 1; act.weak = this.weak = (this.weak + 1 + this.int(HEAL - 1)) % HEAL; }
+      }
+      if (this.has('crowd')) {
+        const stage = Math.min(2, Math.floor((1 - this.enemyHp / this.enemyMax) * 3));
+        if (stage > this.stage) { this.stage = act.crowd = stage; this.every = Math.max(1, this.level.enemy.every - stage); this.timer = Math.min(this.timer, this.every); }
+      }
+      if (this.has('tiers') && this.tier < 2 && this.enemyHp <= this.floor) {
+        this.tier++; act.tier = this.tier + 1; act.weak = this.weak = this.otherWeak();
+      }
+      if (this.has('web')) this.spin1(act);
+      if (--this.timer > 0) {
+        // Босс показывает способность сразу, ещё до первого удара, а вернувшийся злым и перед каждым ударом.
+        if (this.level.boss && (this.turns === 1 || this.level.enemy.angry && this.timer === 1)) this.cast(act, burnt);
+        return done();
+      }
+      this.timer = this.every;
+      this.strike(act, burnt, hurt);
+      return act;
+    }
+
+    otherWeak() { return (this.weak + 1 + this.int(HEAL - 1)) % HEAL; }
+
+    // Паутина прирастает на клетку за ход: от уже занятых клеток, а если их нет, из угла.
+    spin1(act) {
+      if (this.web.length >= WEB) return;
+      const free = list => list.filter(i => !this.web.includes(i));
+      let from = free([...new Set(this.web.flatMap(i => this.near(i)))]);
+      if (!from.length || this.web.length < 4) from = free([0, W - 1, W * (H - 1), W * H - 1]);
+      if (!from.length) return;
+      act.web = from[this.int(from.length)];
+      this.web = [...this.web, act.web];
+    }
+
+    strike(act, burnt, hurt) {
+      const e = this.level.enemy;
+      act.dmg = Math.round(e.dmg * RAGE[+this.raging] * CROWD[this.stage]) + this.heat;
+      if (this.mods.armor) act.dmg = Math.round(act.dmg * (1 - this.mods.armor));
+      act.thrown = [];
+      hurt(act.dmg);
+      if (this.lost) return;
+      const boxesNow = this.cells.filter(c => c && c.t === 'box').length;
+      for (let k = 0; k < (e.boxes || 0) && boxesNow + k < 10; k++) {
+        const free = [];
+        this.cells.forEach((c, i) => { if (this.isClean(c) && !burnt.includes(i)) free.push(i); });
+        if (!free.length) break;
+        const i = free[this.int(free.length)];
+        this.cells[i] = { id: this.nextId++, t: 'box', hp: 1 };
+        act.thrown.push(i);
+      }
+      this.cast(act, burnt);
+    }
+
+    // Способности: после каждого удара, а у босса ещё и после первого хода.
+    cast(act, burnt) {
+      if (this.has('shift')) { this.weak = (this.weak + 1 + this.int(HEAL - 1)) % HEAL; act.weak = this.weak; }
+      if (this.has('shield')) { this.shield = true; act.shield = true; }
+      if (this.has('gobble')) {
+        const food = [];
+        this.cells.forEach((c, i) => { if (c && c.sp) food.push(i); });
+        if (food.length) {
+          const i = food[this.int(food.length)], c = this.cells[i];
+          act.ate = { i, id: c.id, sp: c.sp };
+          this.replaceTile(i);
+        }
+      }
+      if (this.has('freeze')) {
+        const at = this.pickPlain(FREEZE);
+        for (const i of at) this.cells[i].ice = true;
+        if (at.length) act.frozen = at;
+      }
+      if (this.has('fuse')) {
+        const burning = this.cells.filter(c => c && c.fuse).length, at = this.pickPlain(Math.min(FUSE.add, FUSE.max - burning));
+        for (const i of at) this.cells[i].fuse = FUSE.turns;
+        if (at.length) act.fuses = at;
+      }
+      if (this.has('steal')) {
+        const n = Math.floor(this.charge / 2);
+        if (n) { this.charge -= n; act.stolen = n; }
+      }
+      if (this.has('nofeed')) act.healLock = this.healLock = HEAL_LOCK;
+      if (this.has('poison')) act.poison = this.poison = POISON.turns;
+      if (this.has('regen')) {
+        const n = Math.min(this.enemyMax - this.enemyHp, Math.round(this.enemyMax * REGEN));
+        if (n) { this.enemyHp += n; act.healed = n; }
+      }
+      if (this.has('drain') && act.dmg) {
+        const n = Math.min(this.enemyMax - this.enemyHp, Math.round(this.enemyMax * DRAIN * act.dmg));
+        if (n) { this.enemyHp += n; act.drained = n; }
+      }
+      if (this.has('thirst') && act.dmg) {
+        const n = Math.min(this.enemyMax - this.enemyHp, Math.round(this.enemyMax * SIP));
+        if (n) { this.enemyHp += n; act.drained = n; }
+      }
+      if (this.has('heat')) act.heat = this.heat += HEAT;
+      if (this.has('grip')) act.grip = this.grip = GRIP;
+      if (this.has('cheese')) {
+        const got = [];
+        for (let k = 0; k < CHEESE; k++) {
+          const pairs = [];
+          this.cells.forEach((c, i) => { if (this.isClean(c)) for (const j of this.near(i)) if (j > i && this.isClean(this.cells[j])) pairs.push([i, j]); });
+          if (!pairs.length) break;
+          const pair = pairs[this.int(pairs.length)], id = this.nextId++;
+          for (const i of pair) { this.cells[i].glue = id; got.push(i); }
+        }
+        if (got.length) act.glued = got;
+      }
+      if (this.has('tangle')) {
+        const at = this.pickPlain(TANGLE);
+        for (const i of at) this.cells[i].tangle = true;
+        if (at.length) act.tangled = at;
+      }
+      if (this.has('mustard')) {
+        const at = this.pickPlain(MUSTARD, c => c.c !== HEAL);
+        for (const i of at) this.cells[i].mustard = true;
+        if (at.length) act.mustard = at;
+      }
+      if (this.has('popcorn')) {
+        const at = [];
+        for (const i of this.pickPlain(POPCORN)) {
+          const c = this.cells[i], was = c.c;
+          c.c = DUD;
+          if (this.formsRun(i)) c.c = was; else at.push(i);
+        }
+        if (at.length) act.popcorn = at;
+      }
+      if (this.has('barrel') && !this.barrel) {
+        const [i] = this.pickPlain(1, (c, k) => k >= W && k < W * (H - 1));
+        if (i !== undefined) { const id = this.cells[i].id; this.cells[i] = { id: this.nextId++, t: 'box', hp: 2, barrel: true }; act.barrel = { i, id }; }
+      }
+      if (this.has('swallow')) {
+        const held = this.cells.filter(c => c && c.cold).length, at = this.pickPlain(Math.min(COLD.add, COLD.max - held));
+        act.swallowed = at.map(i => {
+          const keep = this.cells[i];
+          this.cells[i] = { id: this.nextId++, t: 'box', hp: 1, cold: true, keep };
+          return { i, id: keep.id };
+        });
+        this.coldHp = this.enemyMax * COLD.hp;
+      }
+      if (this.has('tease')) { this.tease = act.tease = TEASE.turns; act.weak = this.weak = this.otherWeak(); }
+      if (this.has('thick') && act.dmg) act.thick = this.thick = THICK.add;
+      if (this.has('rule')) { const other = RULES.filter(r => r !== this.rule); act.rule = this.rule = other[this.int(other.length)]; }
+      if (this.has('curse')) act.curse = this.curse = { c: this.int(HEAL), turns: CURSE.turns };
+      if (this.has('lid')) act.lid = this.lid = { y: 1 + this.int(H - 2), turns: LID };
+      if (this.has('ink')) {
+        const at = this.pickPlain(INK.n);
+        for (const i of at) this.cells[i].ink = INK.turns;
+        if (at.length) act.inked = at;
+      }
+      for (const [power, key, conf, add] of [['minions', 'minion', MINION, MINION.add], ['melon', 'melon', MELON, 1]]) if (this.has(power)) {
+        const have = this.cells.filter(c => c && c[key]).length;
+        act[power] = this.pickPlain(Math.min(add, conf.max - have), (c, i) => i >= W).map(i => {
+          const { id } = this.cells[i];
+          this.cells[i] = { id: this.nextId++, t: 'box', hp: key === 'melon' ? 2 : 1, [key]: conf.turns || true };
+          return { i, id };
+        });
+      }
+      if (this.has('prank')) { // соседние фишки меняются местами, готовых троек не появляется
+        const was = this.cells.slice();
+        for (const i of this.pickPlain(PRANK)) {
+          const j = this.near(i).find(k => this.isClean(this.cells[k]) && this.cells[k].c !== this.cells[i].c);
+          if (j === undefined) continue;
+          this.swapCells(i, j);
+          if (this.formsRun(i) || this.formsRun(j)) this.swapCells(i, j); else act.pranked = true;
+        }
+        this.moved(act, was);
+      }
+      if (this.has('fog')) act.fog = this.fog = { x: this.int(W - FOG.w + 1), y: this.int(H - FOG.h + 1), w: FOG.w, h: FOG.h, turns: FOG.turns };
+      if (this.has('slice')) {
+        // Ряд пропадает вместе с усилялками, дальше поле осыпается как обычно.
+        const rows = [];
+        for (let y = 1; y < H; y++) if (this.cells.slice(y * W, y * W + W).some(c => c && c.t === 'tile')) rows.push(y);
+        const y = rows[this.int(rows.length)], gone = [];
+        for (let x = 0; x < W; x++) { const i = this.at(x, y), c = this.cells[i]; if (c && c.t === 'tile') { gone.push(c.id); this.cells[i] = null; } }
+        act.sliced = { y, gone };
+      }
+      if (this.has('suck')) {
+        // Каждый ряд съезжает к середине, две средние фишки пропадают, по краям появляются новые. Ряды с ящиками стоят.
+        const was = this.cells.slice(), gone = [];
+        for (let y = 0; y < H; y++) {
+          const row = was.slice(y * W, y * W + W), m = W / 2;
+          if (row.some(c => !c || c.t !== 'tile')) continue;
+          gone.push(row[m - 1].id, row[m].id);
+          const next = [this.tile(this.int(this.level.colors)), ...row.slice(0, m - 1), ...row.slice(m + 1), this.tile(this.int(this.level.colors))];
+          next.forEach((c, x) => { this.cells[this.at(x, y)] = c; });
+        }
+        this.moved(act, was);
+        act.sucked = gone;
+      }
+      if (this.has('spin')) {
+        // Каждое кольцо поля едет на клетку по часовой стрелке. Могут сложиться тройки, их соберёт каскад.
+        const was = this.cells.slice();
+        for (let r = 0; r < W / 2; r++) {
+          const ring = [], z = W - 1 - r;
+          for (let x = r; x < z; x++) ring.push(this.at(x, r));
+          for (let y = r; y < z; y++) ring.push(this.at(z, y));
+          for (let x = z; x > r; x--) ring.push(this.at(x, z));
+          for (let y = z; y > r; y--) ring.push(this.at(r, y));
+          ring.forEach((i, k) => { this.cells[ring[(k + 1) % ring.length]] = was[i]; });
+        }
+        this.moved(act, was);
+        act.spun = true;
+      }
+      if (this.has('dizzy')) {
+        const was = this.cells.slice();
+        this.shuffle();
+        this.moved(act, was);
+        act.dizzy = true;
+      }
+      this.snapGlue();
+    }
+
+    // Клетки поменялись местами: номера в событиях хода указывают на новые места.
+    moved(act, was) {
+      const now = i => this.cells.indexOf(was[i]);
+      for (const k of ['thrown', 'frozen', 'fuses', 'glued', 'tangled', 'mustard', 'popcorn', 'inked']) if (act[k]) act[k] = act[k].map(now);
+      for (const x of [...(act.exploded || []), ...(act.swallowed || []), ...(act.minions || []), ...(act.melon || []), act.ate, act.barrel]) if (x) x.i = now(x.i);
+    }
+
+    // Суперудар сковородой: прямой урон и отсрочка атаки. Хода не тратит.
+    pan() {
+      if (this.charge < this.chargeMax) return null;
+      this.charge = 0;
+      const broke = this.shield; this.shield = false;
+      const damage = this.panDamage;
+      this.enemyHp = Math.max(this.floor, this.enemyHp - damage);
+      this.timer = Math.min(this.timer + 2, 9);
+      const cooled = this.heat; this.heat = 0;
+      this.coldHp -= damage;
+      this.score += 200;
+      return { damage, broke, cooled, thawed: this.release() }; // после thawed поле нужно досчитать каскадом
+    }
+
+    revive() {
+      this.heroHp = Math.round(this.heroMax / 2);
+      this.timer = this.every;
+      this.poison = this.healLock = this.grip = this.heat = 0;
+      this.fog = this.curse = this.lid = null;
+      for (const c of this.cells) if (c) { delete c.fuse; if (c.melon) c.melon = MELON.turns; }
+    }
+
+    // Фишки падают внутри отрезков между ящиками; под ящиком новые появляются из-под него.
+    collapse() {
+      const moves = [];
+      for (let x = 0; x < W; x++) {
+        let bottom = H - 1;
+        while (bottom >= 0) {
+          const solid = y => { const c = this.cells[this.at(x, y)]; return !!c && c.t === 'box'; };
+          if (solid(bottom)) { bottom--; continue; }
+          let top = bottom;
+          while (top > 0 && !solid(top - 1)) top--;
+          let write = bottom;
+          for (let y = bottom; y >= top; y--) {
+            const c = this.cells[this.at(x, y)];
+            if (!c) continue;
+            if (y !== write) {
+              this.cells[this.at(x, write)] = c;
+              this.cells[this.at(x, y)] = null;
+              moves.push({ cell: c, x, from: y, to: write, top, fresh: false });
+            }
+            write--;
+          }
+          for (let k = 1; write >= top; write--, k++) {
+            const c = this.tile(this.int(this.level.colors));
+            this.cells[this.at(x, write)] = c;
+            moves.push({ cell: c, x, from: top - k, to: write, top, fresh: true });
+          }
+          bottom = top - 1;
+        }
+      }
+      this.snapGlue();
+      return moves;
+    }
+
+    swapCells(a, b) { const t = this.cells[a]; this.cells[a] = this.cells[b]; this.cells[b] = t; }
+
+    // Почему фишку нельзя сдвинуть: 'ice', 'glue', 'tangle', 'web', 'lid', 'grip' или ''.
+    stuck(i) {
+      const c = this.cells[i];
+      return c.ice ? 'ice' : c.glue ? 'glue' : c.tangle ? 'tangle' : this.web.includes(i) ? 'web' : this.lid && ((i / W) | 0) === this.lid.y ? 'lid' : c.sp && this.grip ? 'grip' : '';
+    }
+
+    canSwap(a, b) {
+      if (!this.isTile(a) || !this.isTile(b) || this.stuck(a) || this.stuck(b)) return false;
+      const dx = Math.abs(a % W - b % W), dy = Math.abs(((a / W) | 0) - ((b / W) | 0));
+      if (dx + dy !== 1) return false;
+      if (this.cells[a].sp || this.cells[b].sp) return true;
+      this.swapCells(a, b);
+      const ok = this.formsRun(a) || this.formsRun(b);
+      this.swapCells(a, b);
+      return ok;
+    }
+
+    formsRun(i) {
+      const x = i % W, y = (i / W) | 0, c = this.colorAt(x, y);
+      if (c < 0) return false;
+      const count = (dx, dy) => { let n = 0; while (this.colorAt(x + dx * (n + 1), y + dy * (n + 1)) === c) n++; return n; };
+      return count(1, 0) + count(-1, 0) >= 2 || count(0, 1) + count(0, -1) >= 2;
+    }
+
+    allMoves() {
+      const out = [];
+      for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+        const i = this.at(x, y);
+        if (x < W - 1 && this.canSwap(i, i + 1)) out.push([i, i + 1]);
+        if (y < H - 1 && this.canSwap(i, i + W)) out.push([i, i + W]);
+      }
+      return out;
+    }
+
+    // Обмен a -> b. Вызывать после canSwap. Возвращает первую волну.
+    playSwap(a, b) {
+      this.swapCells(a, b);
+      const A = this.cells[b], B = this.cells[a]; // A игрок привёл в клетку b
+      if (!A.sp && !B.sp) return this.clearWave(this.findGroups(), [], [b, a]);
+      if (A.sp && B.sp) {
+        const inert = [a, b], pair = [A.sp, B.sp];
+        if (pair[0] === RAINBOW && pair[1] === RAINBOW) return this.clearWave([], [{ kind: 'all', i: b }], null, { inert });
+        if (pair.includes(RAINBOW)) {
+          const other = A.sp === RAINBOW ? B : A;
+          this.cells.forEach(c => {
+            if (c && c.t === 'tile' && !c.sp && c.c === other.c) c.sp = isRocket(other.sp) ? (this.rng() < .5 ? ROCKET_H : ROCKET_V) : BOMB;
+          });
+          const rainbowAt = A.sp === RAINBOW ? b : a;
+          return this.clearWave([], [{ kind: RAINBOW, i: rainbowAt, color: other.c, step: .7 }], null, { inert: [rainbowAt] });
+        }
+        const kind = pair.every(isRocket) ? 'cross' : pair.every(s => s === BOMB) ? 'megaBomb' : 'bigCross';
+        // Обе фишки стоят рядом, взрыв один, из клетки b.
+        const wave = this.clearWave([], [{ kind, i: b }], null, { inert });
+        if (this.cells[a] === B) this.cells[a] = null;
+        return wave;
+      }
+      const at = A.sp ? b : a, special = A.sp ? A : B, plain = A.sp ? B : A;
+      const blasts = [special.sp === RAINBOW ? { kind: RAINBOW, i: at, color: plain.c } : { kind: special.sp, i: at }];
+      const groups = this.findGroups();
+      const wave = this.clearWave(groups, blasts, [b, a], { inert: [at] });
+      if (this.cells[at] === special) this.cells[at] = null;
+      return wave;
+    }
+
+    cascade(combo) {
+      const g = this.findGroups();
+      return g.length ? this.clearWave(g, [], null, { combo }) : null;
+    }
+
+    // Бустеры. Хода не тратят.
+    useFork(i) {
+      const c = this.cells[i];
+      if (!c) return null;
+      if (c.t === 'box') c.hp = 1;
+      return this.clearWave([], [{ kind: 'cross', i }], null);
+    }
+    usePepper(i) {
+      const c = this.cells[i];
+      if (!c || c.t !== 'tile' || c.sp) return null;
+      c.sp = BOMB;
+      if (c.c === DUD) c.c = this.int(4);
+      this.wipe(c); this.snapGlue(); // перчик снимает лёд, огонь и всё остальное: усилялки всегда чистые
+      return c;
+    }
+    shuffle() {
+      const spots = [];
+      this.cells.forEach((c, i) => { if (c && c.t === 'tile') spots.push(i); });
+      for (let tries = 0; tries < 300; tries++) {
+        const pool = spots.map(i => this.cells[i]);
+        for (let k = pool.length - 1; k > 0; k--) { const j = this.int(k + 1); [pool[k], pool[j]] = [pool[j], pool[k]]; }
+        spots.forEach((i, k) => { this.cells[i] = pool[k]; });
+        if (!this.findGroups().length && this.allMoves().length) { this.snapGlue(); return true; }
+      }
+      // Раскладка не нашлась: меняем цвета и убираем всё, что держит фишки. Сами клетки, усилялки и огонь остаются.
+      const old = spots.map(i => this.cells[i]);
+      this.web = []; this.lid = null;
+      for (let tries = 0; tries < 50; tries++) {
+        this.fillFresh();
+        spots.forEach((i, k) => {
+          const o = old[k];
+          if (!o.sp) o.c = this.cells[i].c;
+          delete o.ice; delete o.glue; delete o.tangle;
+          this.cells[i] = o;
+        });
+        if (!this.findGroups().length && this.allMoves().length) return true;
+      }
+      return false;
+    }
+
+    // ---------- победный салют: монстр повержен, остаток здоровья превращается в усилялки ----------
+    // Снимает с поля всё, что наколдовал монстр, и возвращает проглоченную еду.
+    calm() {
+      this.powers = []; this.web = []; this.fog = this.curse = this.lid = null; this.rule = ''; this.shield = false;
+      this.poison = this.healLock = this.grip = this.heat = this.tease = this.thick = this.dodge = this.coldHp = 0;
+      for (const c of this.cells) if (c && c.t === 'tile') this.wipe(c);
+      return this.release();
+    }
+    // Чем больше здоровья осталось, тем больше усилялок: от одной до восьми.
+    pour() {
+      const n = Math.max(1, Math.round(this.heroHp / this.heroMax * 8)), at = this.pickPlain(n);
+      for (const i of at) {
+        const c = this.cells[i], r = this.rng();
+        c.sp = r < .3 ? ROCKET_H : r < .6 ? ROCKET_V : r < .88 ? BOMB : RAINBOW;
+        if (c.sp === RAINBOW) c.c = -1;
+      }
+      return at;
+    }
+    // Все усилялки поля срабатывают одна за другой. null, если их нет. Здоровье больше не меняется: по нему уже посчитаны звёзды.
+    volley(combo) {
+      const at = [], keep = this.heroHp, colors = [...new Set(this.cells.filter(c => c && c.t === 'tile' && c.sp !== RAINBOW && c.c !== DUD).map(c => c.c))];
+      this.cells.forEach((c, i) => { if (c && c.sp) at.push(i); });
+      if (!at.length) return null;
+      for (let k = at.length - 1; k > 0; k--) { const j = this.int(k + 1); [at[k], at[j]] = [at[j], at[k]]; }
+      let when = 0; // взрывы ускоряются
+      const w = this.clearWave([], at.map((i, k) => ({ kind: this.cells[i].sp, i, delay: k ? when += Math.max(1, 2.6 - k * .2) : 0, color: this.cells[i].sp === RAINBOW ? colors[this.int(colors.length)] : undefined })), null, { combo, once: true });
+      this.heroHp = keep;
+      return w;
+    }
+
+    // Время хода вышло: здоровье тает, пока игрок думает.
+    bleed(n) {
+      this.heroHp = Math.max(0, this.heroHp - n);
+      if (this.has('thirst')) this.enemyHp = Math.min(this.enemyMax, this.enemyHp + Math.round(this.enemyMax * THIRST * n)); // свёкла пьёт то, что вытекло
+    }
+
+    get won() { return this.enemyHp <= 0; }
+    get lost() { return !this.won && this.heroHp <= 0; }
+
+    clone() {
+      const g = Object.create(Game.prototype);
+      Object.assign(g, this);
+      g.cells = this.cells.map(c => (c ? { ...c } : null));
+      g.rng = makeRng(12345 + this.nextId);
+      return g;
+    }
+  }
+
+  const api = { Game, W, H, ROCKET_H, ROCKET_V, BOMB, RAINBOW, HEAL, DUD, RULES, makeRng };
+  if (typeof module !== 'undefined' && module.exports) module.exports = api;
+  else root.Engine = api;
+})(typeof self !== 'undefined' ? self : this);

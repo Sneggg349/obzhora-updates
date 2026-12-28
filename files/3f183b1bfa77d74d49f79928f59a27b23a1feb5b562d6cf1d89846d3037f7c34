@@ -1,0 +1,33 @@
+// Монеты и прокачка. Без DOM: этими же числами пользуется бот в tools/balance.js.
+(function (root) {
+  'use strict';
+
+  const MAX = 10;
+  // f0-f3: урон еды, f4: лечение пончиков, pan: сковорода, hp: здоровье. Порядок такой, в каком средний игрок их покупает.
+  const ORDER = ['f0', 'f1', 'f2', 'f3', 'pan', 'hp', 'f4'];
+  const STEP = { food: 1, heal: .1, pan: 25, hp: 5 };
+  const price = level => (level >= MAX ? Infinity : 100 * (level + 1));
+
+  // Монеты за победу. Повтор пройденного уровня приносит половину.
+  function income(boss, stars, score, again) {
+    const n = (20 + 15 * stars + Math.min(80, Math.floor(score / 100))) * (boss ? 2 : 1);
+    return again ? Math.round(n / 2) : n;
+  }
+  // За поражение: чем больше здоровья снял, тем больше монет.
+  const consolation = done => Math.round(30 * Math.max(0, Math.min(1, done)));
+
+  // Прокачка, с которой обычный игрок приходит на уровень n. Под неё подобрано здоровье монстров.
+  // Считаем, что он собрал 70% монет и покупает всё по очереди.
+  function par(n) {
+    const up = {}; let money = .7 * 150 * (n - 1);
+    for (let k = 0; k < MAX; k++) for (const id of ORDER) {
+      if (money < price(k)) return up;
+      money -= price(k); up[id] = k + 1;
+    }
+    return up;
+  }
+
+  const api = { MAX, ORDER, STEP, price, income, consolation, par };
+  if (typeof module !== 'undefined' && module.exports) module.exports = api;
+  else root.Upgrades = api;
+})(typeof self !== 'undefined' ? self : this);

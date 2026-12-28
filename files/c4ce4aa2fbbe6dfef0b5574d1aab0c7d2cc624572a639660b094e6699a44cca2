@@ -1,0 +1,3 @@
+// Реклама за награду. Рекламной сети пока нет: real=false, и награда выдаётся сразу.
+// Когда подключим AdMob, show() покажет ролик и ответит true, только если его досмотрели.
+self.Ads = { real: false, show: async place => true }; // place: revive, coins, chest, boost

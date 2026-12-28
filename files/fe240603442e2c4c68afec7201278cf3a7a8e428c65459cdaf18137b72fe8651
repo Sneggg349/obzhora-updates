@@ -1,0 +1,263 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title>Битва едой</title>
+<meta name="claude:search" content="Мобильная игра «3 в ряд» с боями: собираешь тройки еды, она летит в монстра и снимает ему здоровье. Есть ракеты, бомбы, радуга, бустеры, удар сковородой, 250 уровней, карта-кухня, боссы и бой дня. Мультяшная ночная кухня, окна в виде чеков, разделочная доска. Match-3 battle game, похоже на Candy Crush с боем.">
+<meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no,viewport-fit=cover">
+<style>
+@font-face{font-family:Rubik;font-weight:500;font-display:swap;src:url(fonts/rubik-cyrillic-500-normal.woff2) format("woff2");unicode-range:U+0301,U+0400-045F,U+0490-0491,U+04B0-04B1,U+2116}
+@font-face{font-family:Rubik;font-weight:700;font-display:swap;src:url(fonts/rubik-cyrillic-700-normal.woff2) format("woff2");unicode-range:U+0301,U+0400-045F,U+0490-0491,U+04B0-04B1,U+2116}
+@font-face{font-family:Rubik;font-weight:500;font-display:swap;src:url(fonts/rubik-latin-500-normal.woff2) format("woff2");unicode-range:U+0000-00FF,U+2000-206F,U+20AC,U+2212}
+@font-face{font-family:Rubik;font-weight:700;font-display:swap;src:url(fonts/rubik-latin-700-normal.woff2) format("woff2");unicode-range:U+0000-00FF,U+2000-206F,U+20AC,U+2212}
+@font-face{font-family:Dela;font-display:swap;src:url(fonts/dela-cyrillic.woff2) format("woff2");unicode-range:U+0301,U+0400-045F,U+0490-0491,U+04B0-04B1,U+2116}
+@font-face{font-family:Dela;font-display:swap;src:url(fonts/dela-latin.woff2) format("woff2");unicode-range:U+0000-00FF,U+2000-206F,U+20AC,U+2212}
+/* Правило материалов: дерево там, где играют, бумага там, где читают, металл там, где нажимают.
+   Горчичная кнопка на экране одна. Красный только у урона и здоровья монстра. Контур у всего один: --ink. */
+:root{color-scheme:dark;--ink:#3a1410;--paper:#fdf0d0;--fold:#ecd6a4;--muted:#7a4f38;--mustard:#f5a81c;--iron:#5b4f4b;--red:#e5372b;
+--cut-top:var(--safe-area-inset-top,env(safe-area-inset-top,0px));--cut-bottom:var(--safe-area-inset-bottom,env(safe-area-inset-bottom,0px))}
+*{box-sizing:border-box;min-width:0}
+html,body{height:100%;margin:0}
+body{background:#4d1513;color:var(--paper);font:500 16px/1.35 Rubik,"Trebuchet MS",sans-serif;overflow:hidden;-webkit-user-select:none;user-select:none;-webkit-tap-highlight-color:transparent}
+#app{position:relative;height:100%;max-width:520px;margin:auto;display:flex;flex-direction:column;overflow:hidden}
+#cv{position:absolute;top:0;left:0;width:100%;height:100%;touch-action:none}
+#app>div{position:relative;pointer-events:none}
+button{font:inherit;color:inherit;border:0;cursor:pointer;pointer-events:auto;touch-action:manipulation}
+button:focus-visible{outline:3px solid #fff;outline-offset:2px}
+/* металл */
+#pause,#m-gear,#boost button,#plate button,#m-top button,#m-plate button,#paper button{border:3px solid var(--ink);border-radius:12px;background:var(--iron);color:var(--paper);box-shadow:inset 0 3px 0 #85766f,inset 0 -5px 0 #3f3532;transition:transform .08s}
+#pause:active,#m-gear:active,#boost button:active,#plate button:active:enabled,#m-top button:active,#m-plate button:active:enabled,#paper button:active:enabled{transform:translateY(2px)}
+/* верх */
+#top{display:grid;grid-template-columns:1fr 48px;gap:12px;align-items:end;padding:calc(8px + var(--cut-top)) 12px 0}
+#foe b{display:flex;justify-content:space-between;align-items:baseline;gap:8px;margin-bottom:4px;line-height:1.2;white-space:nowrap;text-shadow:0 2px 0 var(--ink),2px 0 0 var(--ink),-2px 0 0 var(--ink),0 -2px 0 var(--ink),2px 2px 0 var(--ink),-2px 2px 0 var(--ink),2px -2px 0 var(--ink),-2px -2px 0 var(--ink)}
+#foe-name{font:400 16px/1.2 Dela,Rubik,sans-serif}
+#skills{display:block;max-width:100%;margin-top:4px;padding:3px 9px;border:3px solid var(--ink);border-radius:9px;background:#f7f3ea;color:var(--ink);font-weight:700;font-size:13px;line-height:1.2;text-align:left}
+#skills[hidden]{display:none}
+#lvl{flex:none;font-weight:700;font-size:14px}
+#pause{width:48px;height:48px;padding:0}
+#pause canvas{width:28px;height:28px;display:block;margin:-2px auto 0}
+/* эмалевые шкалы */
+.bar{position:relative;height:24px;border-radius:9px;background:#6d5a50;border:3px solid var(--ink);overflow:hidden}
+.bar i,.bar s{position:absolute;top:0;right:0;bottom:0;left:0;transform-origin:0 50%}
+.bar s{background:#fff0c2;transition:transform .5s .25s ease-out}
+.bar i{background:var(--red);box-shadow:inset 0 3px 0 #ff8a68,inset 0 -4px 0 #b81f1f;transition:transform .15s}
+#me .bar i{background:#f0608f;box-shadow:inset 0 3px 0 #ffa9c6,inset 0 -4px 0 #c43a68}
+.bar em{position:absolute;top:0;right:0;bottom:0;left:0;font:700 14px/18px Rubik,sans-serif;font-variant-numeric:tabular-nums;color:#fff;text-align:center;text-shadow:0 1px 0 var(--ink),1px 0 0 var(--ink),-1px 0 0 var(--ink),0 -1px 0 var(--ink)}
+#scene{flex:1;min-height:120px}
+#me{display:flex;align-items:center;gap:8px;padding:4px 12px 8px;z-index:1}
+#me>canvas{width:28px;height:28px;flex:none}
+#me span{flex:none;display:flex;align-items:center;gap:6px;height:24px;padding:0 6px;border:3px solid var(--ink);border-radius:9px;background:#4d8a1c;color:#fff;font-weight:700;font-size:13px;white-space:nowrap}
+#me span[hidden]{display:none}
+#me span u{text-decoration:none;font-variant-numeric:tabular-nums}
+#ill-lock{background:#8c2f5c!important}
+#ill-grip{background:#9a4a14!important}
+#me .bar{flex:1}
+/* подсказка: бумажная полоска поверх своего здоровья, морду монстра не закрывает */
+#tip{position:absolute;left:12px;right:12px;bottom:4px;margin:auto;width:fit-content;max-width:350px;padding:7px 14px;border:3px solid var(--ink);border-radius:3px;background:var(--paper);color:var(--ink);text-align:center;font-size:14px;line-height:1.25;box-shadow:inset -4px -4px 0 var(--fold);opacity:0;transform:translateY(6px);transition:opacity .2s,transform .2s;z-index:2}
+#tip.on{opacity:1;transform:none}
+#field{margin:0 auto}
+/* плита с кнопками */
+#boost{display:grid;grid-template-columns:1.55fr 1fr 1fr 1fr;gap:8px;margin-top:8px;padding:8px 12px calc(10px + var(--cut-bottom));background:#2e2523;border-top:3px solid var(--ink);box-shadow:inset 0 3px 0 #54463f}
+#boost button{position:relative;height:61px;padding:0 0 3px;display:grid;justify-items:center;align-content:center;font-weight:700;font-size:13px;line-height:1.1}
+#boost canvas{width:32px;height:32px;display:block}
+#boost button:not(#b-pan)>canvas{margin-right:18px}
+#boost u{position:absolute;right:6px;top:5px;font:400 14px/1 Dela,Rubik,sans-serif;text-decoration:none}
+#boost button.sel{background:#8a6a2a;box-shadow:inset 0 0 0 3px var(--mustard)}
+#boost button.empty>*{opacity:.75}#boost button.empty>canvas{opacity:.45}
+#boost #b-pan{grid-template-columns:auto auto;align-items:center;justify-content:center;gap:7px;font:400 14px/1 Dela,Rubik,sans-serif}
+#b-pan i{--k:0deg;display:grid;place-items:center;width:50px;height:50px;border-radius:50%;border:3px solid var(--ink);background:conic-gradient(var(--mustard) var(--k),#8f8079 0)}
+#b-pan i canvas{width:36px;height:36px;border-radius:50%;background:var(--paper)}
+#boost #b-pan.full{background:var(--mustard);color:var(--ink);box-shadow:inset 0 3px 0 #ffd272,inset 0 -5px 0 #c47c0c;animation:beat .7s infinite alternate}
+@keyframes beat{to{transform:scale(1.04)}}
+/* главное меню: кухня, название и плита с кнопками */
+#app>#menu{position:absolute;top:0;right:0;bottom:0;left:0;display:none;flex-direction:column;justify-content:space-between;pointer-events:auto;background:#2e2523;z-index:3}
+#app>#menu.on{display:flex}
+#mv{position:absolute;top:0;left:0;width:100%;height:100%}
+#menu h1{position:relative;margin:calc(max(20px,14vh - 64px) + var(--cut-top)) 0 0;color:var(--paper);font:400 clamp(44px,min(16vw,9.5vh),76px)/.98 Dela,Rubik,sans-serif;text-align:center;transform:rotate(-4deg);text-shadow:0 4px 0 var(--ink),4px 0 0 var(--ink),-4px 0 0 var(--ink),0 -4px 0 var(--ink),3px 3px 0 var(--ink),-3px 3px 0 var(--ink),3px -3px 0 var(--ink),-3px -3px 0 var(--ink),0 9px 0 var(--ink)}
+#m-gear{position:absolute;top:calc(8px + var(--cut-top));right:12px;width:48px;height:48px;padding:0}
+#m-gear canvas{display:block;width:30px;height:30px;margin:-2px auto 0}
+#plate{position:relative;padding:12px 12px calc(12px + var(--cut-bottom));background:#2e2523;border-top:3px solid var(--ink);box-shadow:inset 0 3px 0 #54463f}
+#plate button{display:block;width:100%;font-weight:700;font-size:14px;line-height:1.15}
+#plate .main{min-height:72px;padding:4px 10px 8px;background:var(--mustard);color:var(--ink);font:400 24px/1.1 Dela,Rubik,sans-serif;box-shadow:inset 0 3px 0 #ffd272,inset 0 -6px 0 #c47c0c}
+#plate .main small{display:block;margin-top:3px;font:700 14px/1.2 Rubik,sans-serif}
+#plate .row{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-top:8px}
+#plate .row button{display:grid;justify-items:center;align-content:center;min-height:88px;padding:4px 2px 8px}
+#plate .row canvas{width:40px;height:40px;margin-bottom:2px}
+#plate .row small{display:block;font:500 13px/1.2 Rubik,sans-serif}
+#plate .row.two button{min-height:76px}
+#plate .row.two canvas{width:32px;height:32px;margin:0 0 2px}
+#plate .row button:disabled{opacity:.6;cursor:default}
+#boot{position:fixed;top:0;right:0;bottom:0;left:0;z-index:9;display:flex;flex-direction:column;align-items:center;justify-content:center;background:#12625f;color:var(--paper);transition:opacity .25s}
+#boot.off{opacity:0;visibility:hidden;pointer-events:none;transition:opacity .25s,visibility 0s .25s}
+#boot b{font:400 clamp(44px,16vw,76px)/.98 Dela,Rubik,sans-serif;text-align:center;transform:rotate(-4deg);text-shadow:0 4px 0 var(--ink),4px 0 0 var(--ink),-4px 0 0 var(--ink),0 -4px 0 var(--ink),3px 3px 0 var(--ink),-3px 3px 0 var(--ink),3px -3px 0 var(--ink),-3px -3px 0 var(--ink),0 9px 0 var(--ink)}
+#boot div{display:flex;margin-top:64px;padding:0 12px;border-bottom:16px solid #b86a33;box-shadow:0 4px 0 var(--ink);background:linear-gradient(var(--ink),var(--ink)) bottom/100% 3px no-repeat}
+#boot img{width:52px;height:52px;margin:0 3px;filter:brightness(0);opacity:.35;transition:opacity .2s}
+#boot img.in{filter:none;opacity:1}
+#boot p{margin:20px 0 0;font:700 16px/1.3 Rubik,sans-serif}
+#toast{position:absolute!important;left:50%;box-sizing:border-box;transform:translateX(-50%);bottom:calc(210px + var(--cut-bottom));z-index:8;width:max-content;max-width:calc(100% - 32px);padding:10px 16px;border:3px solid var(--ink);border-radius:3px;background:var(--paper);color:var(--ink);font:700 15px/1.3 Rubik,sans-serif;text-align:center;opacity:0;visibility:hidden;pointer-events:none;transition:opacity .15s}
+#toast.on{opacity:1;visibility:visible}
+#plate button.link{min-height:44px;margin-top:4px;border-color:transparent;background:none;box-shadow:none;font-weight:500;text-decoration:underline;text-underline-offset:4px}
+#plate .up{min-height:44px;margin-bottom:8px}
+/* чек с рваным краем */
+#dlg{position:absolute!important;top:0;right:0;bottom:0;left:0;display:none;grid-template-rows:minmax(0,1fr);place-items:center;padding:calc(16px + var(--cut-top)) 16px calc(16px + var(--cut-bottom));background:#1a0807cc;pointer-events:auto!important;z-index:4}
+#dlg.on{display:grid}
+#card{display:flex;flex-direction:column;width:100%;max-width:342px;max-height:100%;color:var(--ink)}
+#card::before,#card::after{content:"";flex:none;height:11px;background:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='19' height='11'%3E%3Cpath d='M0 11V10L9.500 2 19 10V11Z' fill='%23fdf0d0'/%3E%3Cpath d='M-2 11.700L9.500 2 21 11.700' fill='none' stroke='%233a1410' stroke-width='3'/%3E%3C/svg%3E") 0 0/19px 11px round no-repeat}
+#card::before{order:1}
+#card::after{order:3;background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='19' height='11'%3E%3Cpath d='M0 0V1L9.500 9 19 1V0Z' fill='%23fdf0d0'/%3E%3Cpath d='M-2 -.7L9.500 9 21 -.7' fill='none' stroke='%233a1410' stroke-width='3'/%3E%3C/svg%3E")}
+#crest{flex:none;display:flex;justify-content:center;align-items:flex-end;position:relative;z-index:1}
+#paper{order:2;flex:0 1 auto;overflow-y:auto;scrollbar-width:none;margin:-1px 0;padding:12px 20px 14px;background:var(--paper);border:solid var(--ink);border-width:0 3px;box-shadow:inset -5px 0 0 var(--fold)}
+#paper::-webkit-scrollbar,.zones::-webkit-scrollbar{display:none}
+#crest .clip{width:92px;height:30px;margin-bottom:-22px;border:3px solid var(--ink);border-radius:7px 7px 4px 4px;background:#a9b8bf;box-shadow:inset 0 3px 0 #e3ebed,inset 0 -6px 0 #7d8d95}
+#crest .foe{display:block;width:198px;height:180px;margin-bottom:-14px}
+#crest .stars{display:flex;align-items:flex-end;margin-bottom:-24px}
+#crest .stars canvas{width:76px;height:76px;display:block;margin:0 1px;animation:stamp .28s cubic-bezier(.2,.8,.3,1) both}
+#crest .stars span:nth-child(2) canvas{width:96px;height:96px;margin-bottom:14px;animation-delay:.16s}
+#crest .stars span:nth-child(3) canvas{animation-delay:.32s}
+#crest .stars .off canvas{animation:none;filter:grayscale(1) brightness(.55);opacity:.8}
+#crest .broken{position:absolute;right:-10px;bottom:-10px;transform:rotate(12deg)}
+#crest .broken canvas{display:block;width:84px;height:84px}
+@keyframes stamp{from{transform:scale(1.7);opacity:0}}
+#card.stars-on #paper{padding-top:26px}
+#paper h1{margin:0 0 8px;font:400 25px/1.15 Dela,Rubik,sans-serif;text-wrap:balance}
+#paper p{margin:0 0 10px}
+#paper .no{display:flex;justify-content:space-between;margin:0 0 6px;padding-bottom:6px;border-bottom:2px dashed #b48c67;color:var(--muted);font-size:14px;font-variant-numeric:tabular-nums}
+.line{display:flex;align-items:baseline;gap:6px;margin:6px 0}
+.line::before{content:"";order:1;flex:1;border-bottom:2px dotted #b48c67}
+.line b{order:2;font-weight:700;font-variant-numeric:tabular-nums}
+.reward{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:0 12px;margin:4px 0}
+.gifts{display:flex;flex-wrap:wrap;gap:4px 14px;margin:6px 0 4px}
+.gifts span{display:flex;align-items:center;gap:4px;font:400 17px/1 Dela,Rubik,sans-serif}
+.gifts canvas{width:42px;height:42px}
+#paper button{display:block;width:100%;min-height:48px;margin-top:10px;padding:4px 10px 7px;font-weight:700;font-size:16px;line-height:1.15}
+#paper button.main{min-height:60px;background:var(--mustard);color:var(--ink);font:400 18px/1.15 Dela,Rubik,sans-serif;box-shadow:inset 0 3px 0 #ffd272,inset 0 -6px 0 #c47c0c}
+#paper button.main small{display:block;margin-top:2px;font:500 14px/1.2 Rubik,sans-serif}
+#paper button.link{min-height:44px;margin-top:4px;padding:4px;border-color:transparent;background:none;box-shadow:none;color:var(--ink);font-weight:500;text-decoration:underline;text-underline-offset:4px}
+#paper .row{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+#paper button.tog{display:grid;grid-template-columns:30px 1fr 46px;gap:10px;align-items:center;margin:0;padding:4px 0;min-height:48px;border:0;border-radius:0;background:none;box-shadow:none;color:var(--ink);text-align:left}
+#paper .togs{margin:12px 0 4px;border:dashed #b48c67;border-width:2px 0}
+.tog canvas{width:30px;height:30px}
+.tog i{display:block;height:26px;border:3px solid var(--ink);border-radius:8px;background:#cbb48a}
+.tog i::before{content:"";display:block;width:20px;height:20px;border-radius:5px;background:#fff;box-shadow:inset 0 -4px 0 #c9d4d8,0 0 0 3px var(--ink);transition:transform .15s}
+.tog[aria-checked=true] i{background:#4c9a45}
+.tog[aria-checked=true] i::before{transform:translateX(20px)}
+#paper ul{list-style:none;margin:8px 0 0;padding:0;font-size:15px;line-height:1.3}
+#paper li{display:grid;grid-template-columns:40px 1fr;gap:10px;align-items:center;margin-top:10px}
+#paper li canvas{width:40px;height:40px}
+#paper li .two{display:flex;width:40px}#paper li .two canvas{width:24px;height:24px;margin:0 -2px}
+#paper .pw li{display:block}
+#paper .pw b{display:block;font:400 16px/1.3 Dela,Rubik,sans-serif}
+#paper .ver{margin:6px 0 0;color:var(--muted);font-size:14px}
+/* карта-кухня */
+#app>#map{position:absolute;top:0;right:0;bottom:0;left:0;display:none;flex-direction:column;pointer-events:auto;background:#2e2523;z-index:3}
+#app>#map.on{display:flex}
+#m-top,#m-plate{position:relative;z-index:1;background:#2e2523}
+#m-top{display:grid;grid-template-columns:auto 1fr auto;gap:10px;align-items:center;padding:calc(8px + var(--cut-top)) 12px 8px;border-bottom:3px solid var(--ink)}
+#m-top button,#m-plate button{min-height:48px;font-weight:700;font-size:15px}
+#m-top button{padding:2px 12px 5px}
+#m-top #m-zone{padding:2px 4px 5px;font:400 clamp(12px,3.6vw,15px)/1.1 Dela,Rubik,sans-serif}
+#m-stars{display:grid;grid-template-columns:24px 1fr;gap:0 5px;align-items:center;font:400 17px/1 Dela,Rubik,sans-serif}
+#m-stars i{width:24px;height:24px;background:var(--star) 0 0/24px 24px}
+#m-gift{grid-row:2;grid-column:1/3;margin-top:3px;font:500 13px/1.1 Rubik,sans-serif}
+#m-view{position:relative;z-index:0;flex:1;min-height:0;overflow-y:auto;overflow-x:hidden;scrollbar-width:none;overscroll-behavior:contain;background:#1b0d2a}
+#m-view::-webkit-scrollbar{display:none}
+#m-world{position:relative;overflow:hidden}
+.part{position:absolute;left:0;right:0}
+.part>canvas{display:block;width:100%;height:100%}
+.part .dark{position:absolute;top:0;right:0;bottom:0;left:0;background:#1b0d2a;opacity:.8;pointer-events:none;transition:opacity .9s}
+.part.lit .dark{opacity:0}
+.part button{position:absolute;width:58px;height:58px;margin:-29px 0 0 -29px;padding:0;border:4px solid var(--ink);border-radius:50%;background:#f7f3ea;color:var(--ink);box-shadow:inset 0 0 0 5px #dfe7e8,0 5px 0 #3a141088;font:400 18px/1 Dela,Rubik,sans-serif}
+.part .done{background:#ffd98a;box-shadow:inset 0 0 0 5px var(--mustard),0 5px 0 #3a141088}
+.part .shut{background:#b9b0a8;box-shadow:inset 0 0 0 5px #a1978f,0 5px 0 #3a141088;color:#5d4a43}
+.part button em{position:absolute;left:0;right:0;top:44px;height:16px;margin:auto;background:var(--star) 0 0/16px 16px repeat-x;pointer-events:none}
+.part .now{outline:4px solid #fff;outline-offset:2px}
+.part .lair{width:190px;height:196px;margin:-172px 0 0 -95px;border:0;border-radius:18px;background:none;box-shadow:none}
+.part .lair.now{outline:0}
+.part .lair b{position:absolute;left:50%;bottom:0;min-width:56px;height:38px;margin-left:-34px;padding:7px 8px 0;border:4px solid var(--ink);border-radius:12px;background:#c9a2cf;box-shadow:inset 0 3px 0 #e6cdea,inset 0 -5px 0 #a679ae;font-weight:400}
+.part .lair.done b{background:#ffd98a;box-shadow:inset 0 3px 0 #ffefc9,inset 0 -5px 0 #e5ae47}
+.part .lair.shut b{background:#b9b0a8;box-shadow:inset 0 -5px 0 #a1978f}
+.part .lair.now b{outline:4px solid #fff}
+.part .lair em{top:auto;bottom:-14px}
+#cart{position:absolute;left:0;top:0;width:88px;height:88px;pointer-events:none;z-index:5;will-change:transform}
+#m-plate{padding:10px 12px calc(10px + var(--cut-bottom));border-top:3px solid var(--ink);box-shadow:inset 0 3px 0 #54463f}
+#m-plate .main{display:flex;align-items:center;justify-content:center;gap:12px;width:100%;min-height:72px;padding:0 12px 4px;background:var(--mustard);color:var(--ink);box-shadow:inset 0 3px 0 #ffd272,inset 0 -6px 0 #c47c0c}
+#m-plate .main:disabled{background:#a1978f;box-shadow:inset 0 3px 0 #beb5ad,inset 0 -6px 0 #7d736c;cursor:default}
+#m-plate canvas{flex:none;width:64px;height:64px}
+#m-plate b{display:block;font:400 24px/1.1 Dela,Rubik,sans-serif}
+#m-plate small{display:block;margin-top:3px;font:700 14px/1.2 Rubik,sans-serif}
+.zones{max-height:calc(100vh - 260px);overflow-y:auto;scrollbar-width:none}
+#paper .zones button{display:flex;justify-content:space-between;align-items:center;gap:8px;margin-top:8px;text-align:left;font-size:15px}
+.zones small{flex:none;font:500 13px/1.2 Rubik,sans-serif}
+#paper .zones button:disabled{border:2px dashed #b48c67;background:none;box-shadow:none;color:var(--muted);cursor:default}
+/* прокачка и книга монстров */
+#paper .shop li{grid-template-columns:40px 1fr auto;margin-top:8px}
+#paper .shop b{display:block;font-weight:700}
+#paper .shop small{font:500 14px/1.2 Rubik,sans-serif;color:var(--muted);font-variant-numeric:tabular-nums}
+#paper .shop button{display:flex;align-items:center;justify-content:center;width:88px;min-height:44px;margin:0;padding:2px 6px 5px;font-variant-numeric:tabular-nums}
+#paper .shop button canvas,.line b canvas.coin{width:20px;height:20px;margin-right:5px}
+#paper .shop button:disabled{opacity:.5;cursor:default}
+.line b{display:flex;align-items:center}
+.line b canvas{width:32px;height:32px}
+.line b.money canvas{width:20px;height:20px;margin-right:5px}
+#paper .perk{display:grid;grid-template-columns:44px 1fr;gap:12px;align-items:center;padding:8px 12px 11px;background:#ffd98a;color:var(--ink);box-shadow:inset 0 3px 0 #ffefc9,inset 0 -5px 0 #e5ae47;text-align:left}
+#paper .perk canvas{width:44px;height:44px}
+#paper .perk b{display:block;font:400 16px/1.2 Dela,Rubik,sans-serif}
+#paper .perk small{display:block;margin-top:2px;font:500 14px/1.25 Rubik,sans-serif}
+#paper .picks{gap:4px 10px}
+#paper .picks canvas{width:30px;height:30px}
+#paper h2{margin:14px 0 6px;font:400 16px/1.2 Dela,Rubik,sans-serif}
+.mons{display:grid;grid-template-columns:repeat(4,1fr);gap:8px}
+#paper .mons button{margin:0;min-height:0;padding:4px;border-radius:8px;background:#ffd98a;box-shadow:inset 0 -4px 0 #e5ae47}
+#paper .mons button:disabled{border:2px dashed #b48c67;background:none;box-shadow:none;cursor:default}
+.mons canvas{display:block;width:100%;height:auto}
+#paper .langs{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin:12px 0 4px}
+#paper .langs button{margin:0;min-height:44px;padding:2px 0 5px;font-size:13px}
+#paper .langs button[aria-pressed=true]{background:#ffd98a;color:var(--ink);box-shadow:inset 0 3px 0 #ffefc9,inset 0 -5px 0 #e5ae47}
+/* семь дней боя дня */
+.week{display:grid;grid-template-columns:repeat(7,1fr);gap:4px;margin:10px 0 4px}
+.week span{padding:5px 0 6px;border:2px dashed #b48c67;border-radius:4px;color:var(--muted);text-align:center;font:400 14px/1.2 Dela,Rubik,sans-serif}
+.week small{display:block;font:500 13px/1.2 Rubik,sans-serif}
+.week .got{border-style:solid;background:var(--fold)}
+.week .day{border:3px solid var(--ink);padding:4px 0 5px;background:#ffd98a;color:var(--ink)}
+@media(max-height:640px){#boost button{height:52px}#b-pan i{width:42px;height:42px}#boost canvas{width:26px;height:26px}#b-pan i canvas{width:30px;height:30px}#boost{margin-top:6px;padding:5px 12px calc(5px + var(--cut-bottom))}#scene{min-height:100px}#crest .foe{width:143px;height:130px}#paper{padding:8px 16px 8px}#crest .stars{margin-bottom:-28px}#paper ul{font-size:14px;margin-top:4px}#paper li{margin-top:6px;grid-template-columns:34px 1fr}#paper li canvas{width:34px;height:34px}#paper li .two{width:34px}#paper li .two canvas{width:21px;height:21px}}
+@media(prefers-reduced-motion:reduce){#boost #b-pan.full,#crest .stars canvas{animation:none}}
+</style>
+</head>
+<body>
+<div id="boot"><b>Битва<br>едой</b><div><img src="assets/tiles/0.png" alt=""><img src="assets/tiles/1.png" alt=""><img src="assets/tiles/2.png" alt=""><img src="assets/tiles/3.png" alt=""><img src="assets/tiles/4.png" alt=""></div><p>Накрываем на стол</p></div>
+<script src="lang.js"></script>
+<script>setTimeout(function () { document.getElementById('boot').className = 'off'; }, 20000);</script>
+<div id="app">
+  <canvas id="cv" aria-label="Игровое поле 8 на 8. Меняй соседнюю еду местами."></canvas>
+  <div id="top">
+    <div id="foe"><b><span id="foe-name"></span><span id="lvl"></span></b><div class="bar"><s></s><i></i><em></em></div><button id="skills" hidden></button></div>
+    <button id="pause" aria-label="Пауза"></button>
+  </div>
+  <div id="scene"></div>
+  <div id="me"><div id="tip" role="status"></div><div class="bar"><s></s><i></i><em></em></div><span id="ill-poison" hidden>Яд <u></u></span><span id="ill-lock" hidden>Без лечения <u></u></span><span id="ill-grip" hidden>Захват <u></u></span></div>
+  <div id="field"></div>
+  <div id="boost">
+    <button id="b-pan"><i></i><span>Удар</span></button>
+    <button id="b-fork"><u></u><span>Вилка</span></button>
+    <button id="b-pepper"><u></u><span>Перчик</span></button>
+    <button id="b-shuffle"><u></u><span>Смешать</span></button>
+  </div>
+  <div id="menu"><canvas id="mv" aria-hidden="true"></canvas><h1>Битва<br>едой</h1><button id="m-gear" aria-label="Настройки"></button><div id="plate"></div></div>
+  <div id="map"><div id="m-top"><button id="m-back">Назад</button><button id="m-zone" aria-label="Выбрать зону кухни"></button><div id="m-stars"><small id="m-gift"></small><i></i><b></b></div></div><div id="m-view"><div id="m-world"><canvas id="cart" aria-hidden="true"></canvas></div></div><div id="m-plate"></div></div>
+  <div id="toast" role="status"></div>
+  <div id="dlg" role="dialog" aria-modal="true"><div id="card"><div id="crest"></div><div id="paper"></div></div></div>
+</div>
+<script src="version.js"></script>
+<script src="update.js"></script>
+<script src="upgrades.js"></script>
+<script src="book.js"></script>
+<script src="ads.js"></script>
+<script src="engine.js"></script>
+<script src="levels.js"></script>
+<script src="run.js"></script>
+<script src="art.js"></script>
+<script src="sound.js"></script>
+<script src="map.js"></script>
+<script src="main.js"></script>
+</body>
+</html>

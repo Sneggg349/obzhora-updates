@@ -1,0 +1,58 @@
+// Забег: боссы подряд, после каждой победы усиление на выбор. Без DOM, этими же правилами играет бот в tools/run.js.
+(function (root) {
+  'use strict';
+  const node = typeof module !== 'undefined' && module.exports;
+  const { makeRng } = node ? require('./engine.js') : root.Engine;
+
+  // up: что меняется в прокачке движка, mods: особые правила, max: сколько раз можно взять за забег.
+  const PERKS = {
+    f0: { icon: 'tile:0', name: 'Острый помидор', text: 'Помидоры бьют на 4 сильнее', max: 4, up: { f0: 4 } },
+    f1: { icon: 'tile:1', name: 'Выдержанный сыр', text: 'Сыр бьёт на 4 сильнее', max: 4, up: { f1: 4 } },
+    f2: { icon: 'tile:2', name: 'Дикая брокколи', text: 'Брокколи бьёт на 4 сильнее', max: 4, up: { f2: 4 } },
+    f3: { icon: 'tile:3', name: 'Морской укус', text: 'Рыбки бьют на 4 сильнее', max: 4, up: { f3: 4 } },
+    food: { icon: 'icon:pepper', name: 'Щепотка соли', text: 'Вся еда бьёт на 1 сильнее', max: 5, up: { f0: 1, f1: 1, f2: 1, f3: 1 } },
+    heal: { icon: 'tile:4', name: 'Сахарная глазурь', text: 'Пончики лечат на 40% лучше', max: 4, up: { f4: 4 } },
+    pan: { icon: 'icon:pan', name: 'Чугунное дно', text: 'Сковорода бьёт на 125 сильнее', max: 4, up: { pan: 5 } },
+    charge: { icon: 'icon:pan', name: 'Быстрый огонь', text: 'Сковорода заряжается быстрее', max: 2, mods: { charge: 1 } },
+    hp: { icon: 'icon:heart', name: 'Плотный ужин', text: 'Здоровья больше на 20', max: 5, up: { hp: 4 }, heal: 20 },
+    rest: { icon: 'icon:heart', name: 'Перекус', text: 'Сразу вернуть 50 здоровья', max: 99, heal: 50 },
+    blast: { icon: 'sp:bomb:1', name: 'Больше пороха', text: 'Взрывы бьют на 30% сильнее', max: 3, mods: { blast: .3 } },
+    chain: { icon: 'icon:star', name: 'Цепная реакция', text: 'Цепочки растут в силе вдвое быстрее', max: 2, mods: { chain: .25 } },
+    weak: { icon: 'icon:broken', name: 'Больное место', text: 'Еда, которой боится босс, бьёт ещё сильнее', max: 2, mods: { weak: 1 } },
+    start: { icon: 'sp:rocketH:0', name: 'Заготовки', text: 'Каждый бой начинается с двух усилялок', max: 3, mods: { start: 2 } },
+    leech: { icon: 'icon:fork', name: 'Жадный рот', text: 'Каждые 200 урона лечат на 1', max: 3, mods: { leech: .005 } },
+    armor: { icon: 'box:2', name: 'Толстый фартук', text: 'Удары боссов слабее на 12%', max: 3, mods: { armor: .12 } },
+    slow: { icon: 'icon:lock', name: 'Фора', text: 'Первый удар босса на 2 хода позже', max: 2, mods: { slow: 2 } },
+    forge: { icon: 'sp:rainbow:-1', name: 'Кухонная магия', text: 'Каждые 4 хода еда превращается в бомбу', max: 2, mods: { forge: 1 } }
+  };
+  const REST = 15; // столько здоровья возвращается после победы
+  const hpOf = i => 50 * Math.round(1500 * 1.18 ** i / 50), biteOf = i => 6.5 + .55 * i; // здоровье босса и его урон за ход
+
+  const Run = {
+    PERKS, REST,
+    fresh: seed => ({ seed, beaten: 0, hp: 100, picks: {}, score: 0 }),
+    // Прокачка для движка из выбранных усилений.
+    gear(run) {
+      const up = { mods: {} };
+      for (const id in run.picks) for (const [from, to] of [[PERKS[id].up, up], [PERKS[id].mods, up.mods]]) for (const k in from || {}) to[k] = (to[k] || 0) + from[k] * run.picks[id];
+      return up;
+    },
+    max: run => 100 + 5 * (Run.gear(run).hp || 0),
+    // Сначала четыре босса из первых десяти, дальше остальные вперемешку. Порядок зависит только от seed.
+    foe(run, levels) {
+      const first = levels.filter(l => l.boss && l.n <= 200), rng = makeRng(run.seed);
+      const mix = a => { a = a.slice(); for (let k = a.length - 1; k > 0; k--) { const j = Math.floor(rng() * (k + 1)); [a[k], a[j]] = [a[j], a[k]]; } return a; };
+      const easy = mix(first.slice(0, 10)), order = [...easy.slice(0, 4), ...mix([...easy.slice(4), ...first.slice(10)])], i = run.beaten, l = order[i % order.length], e = l.enemy;
+      return { n: 0, boss: true, heroHp: 100, colors: 5, boxes: [], enemy: { kind: e.kind, weak: e.weak, every: e.every, powers: e.powers, hp: hpOf(i), dmg: Math.round(biteOf(i) * e.every) } };
+    },
+    offer(run) {
+      const rng = makeRng(run.seed * 31 + run.beaten * 977 + 5), pool = Object.keys(PERKS).filter(id => (run.picks[id] || 0) < PERKS[id].max && (id !== 'rest' || run.hp < Run.max(run) - 30)), out = [];
+      while (out.length < 3 && pool.length) out.push(pool.splice(Math.floor(rng() * pool.length), 1)[0]);
+      return out;
+    },
+    win(run, hp, score) { run.beaten++; run.score += score; run.hp = Math.min(Run.max(run), hp + REST); run.offer = Run.offer(run); delete run.foe; delete run.risen; },
+    pick(run, id) { run.picks[id] = (run.picks[id] || 0) + 1; run.hp = Math.min(Run.max(run), run.hp + (PERKS[id].heal || 0)); delete run.offer; },
+    coins: run => run.beaten * 40
+  };
+  if (node) module.exports = Run; else root.Run = Run;
+})(typeof self !== 'undefined' ? self : this);
