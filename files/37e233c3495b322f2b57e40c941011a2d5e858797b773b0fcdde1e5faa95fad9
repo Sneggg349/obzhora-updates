@@ -1,0 +1,24 @@
+// Подгонка под любой экран. На телефоне масштаб 1, как задумано. На планшете вся игра увеличивается целиком,
+// а если экран шире, чем выше, у #app появляется класс wide: слева монстр и кнопки, справа поле.
+// Внутри #app все размеры в «точках игры». Координаты касаний и getBoundingClientRect делим на Fit.u: для этого rect() и at().
+(function (root) {
+  'use strict';
+  const doc = document.documentElement, Fit = root.Fit = {
+    u: 1, wide: false,
+    plan(W, H) { // чистый расчёт: масштаб и раскладка
+      const wide = W > H * 1.1, big = wide ? Math.min(H / 600, W / 930) : Math.min(W / 480, H / 860);
+      return { wide, u: wide ? Math.max(.5, big) : big > 1 ? big : Math.min(1, W / 320, H / 500) };
+    },
+    // Пикселей холста на одну точку игры. Потолок бережёт слабые планшеты.
+    dpr() { return Math.min(Fit.u > 1 ? 2.5 : 2, Math.max(1, (root.devicePixelRatio || 1) * Fit.u)); },
+    rect(el) { const r = el.getBoundingClientRect(), u = Fit.u; return { left: r.left / u, top: r.top / u, width: r.width / u, height: r.height / u, right: r.right / u, bottom: r.bottom / u }; },
+    at(e) { return { x: e.clientX / Fit.u, y: e.clientY / Fit.u }; }
+  };
+  function fit() {
+    const W = root.innerWidth, H = root.innerHeight; if (W < 50 || H < 50) return; // в фоне окно бывает нулевым
+    const p = Fit.plan(W, H), w = W / p.u, h = H / p.u; Fit.u = p.u; Fit.wide = p.wide;
+    const s = doc.style; s.setProperty('--u', p.u); s.setProperty('--w', w + 'px'); s.setProperty('--h', h + 'px');
+    doc.classList.toggle('wide', p.wide); doc.classList.toggle('low', !p.wide && h <= 640); doc.classList.toggle('scaled', p.u !== 1);
+  }
+  fit(); root.addEventListener('resize', fit);
+})(self);
