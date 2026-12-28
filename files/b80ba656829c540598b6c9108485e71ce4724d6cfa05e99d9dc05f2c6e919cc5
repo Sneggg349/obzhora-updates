@@ -1,0 +1,1563 @@
+// Экран боя: ввод, анимации, окна. Правила лежат в engine.js и сюда не дублируются.
+{
+  const { Game, W, H, BOMB, RAINBOW } = Engine;
+  const $ = id => document.getElementById(id);
+  const cv = $('cv'), ctx = cv.getContext('2d');
+  const calm = matchMedia('(prefers-reduced-motion: reduce)').matches;
+  const rnd = (a, b) => a + Math.random() * (b - a);
+  const pick = a => a[Math.floor(Math.random() * a.length)];
+  const lerp = (a, b, k) => a + (b - a) * k;
+
+  // ---------- сохранение ----------
+  const KEY = 'food-fight-v1';
+  const save = { level: 1, stars: {}, boost: { fork: 2, pepper: 2, shuffle: 2 }, chests: 0, daily: { last: 0, streak: 0, offered: 0 }, fx: true, music: true };
+  try { Object.assign(save, JSON.parse(localStorage.getItem(KEY) || '{}')); } catch (e) { /* играем без сохранения */ }
+  const store = () => { try { localStorage.setItem(KEY, JSON.stringify(save)); } catch (e) { /* не страшно */ } };
+  // У старых сохранений монет не было: отдаём их за уже пройденные уровни и заполняем книгу.
+  if (save.coins === undefined) {
+    save.coins = 0; save.up = {}; save.book = {};
+    for (const l of LEVELS) {
+      const past = l.n < save.level; if (!past && !save.stars[l.n]) continue;
+      save.book[l.enemy.kind] = (save.book[l.enemy.kind] || 0) + 1;
+      if (past) save.coins += Upgrades.income(l.boss, save.stars[l.n] || 1, (save.best || {})[l.n] || 5000);
+    }
+    save.welcome = save.coins; store();
+  }
+  // Статистика игрока. У старых сохранений известны только победы.
+  save.stat = Object.assign({ wins: Object.values(save.book).reduce((a, b) => a + b, 0), losses: 0, hit: 0, chain: 0, made: 0, earned: 0, sec: 0 }, save.stat);
+  const earn = n => { save.coins += n; save.stat.earned += n; };
+  const today = () => { const d = new Date(); return Math.round(Date.UTC(d.getFullYear(), d.getMonth(), d.getDate()) / 864e5); };
+  const BOOSTS = ['fork', 'pepper', 'shuffle'], CHEST = 15, DAILY_FROM = 6;
+  const GIFT = { fork: 'вилка', pepper: 'перчик', shuffle: 'перемешивание' };
+  function give(count) { // выдаёт случайные бустеры и возвращает картинки для окна
+    const got = {};
+    for (let k = 0; k < count; k++) { const b = count >= 3 ? BOOSTS[k % 3] : pick(BOOSTS); save.boost[b]++; got[b] = (got[b] || 0) + 1; }
+    return `<div class="gifts">${Object.entries(got).map(([b, n]) => `<span data-icon="icon:${b}" aria-label="${GIFT[b]}">×${n}</span>`).join('')}</div>`;
+  }
+  const starSum = () => Object.values(save.stars).reduce((a, b) => a + b, 0);
+  // Бой дня: у всех в этот день один монстр и одно поле.
+  const daily = {
+    open: () => save.level >= DAILY_FROM, done: () => save.daily.last === today(),
+    streak: () => (today() - save.daily.last <= 1 ? save.daily.streak : 0),
+    prize: day => [1, 1, 2, 2, 3, 3, 6][(day - 1) % 7],
+    level: () => { const pool = LEVELS.filter(l => l.n > 6 && l.n % 5 > 1); return pool[(today() * 7) % pool.length]; }
+  };
+  Object.assign(Sound.on, { fx: save.fx, music: save.music });
+
+  // ---------- состояние ----------
+  let g, num = 1, busy = true, over = false, revived = false, mode = null, picked = -1, idle = 0, hint = null, run = 0;
+  let dpr = 1, VW = 0, VH = 0, cell = 40, fx = 0, fy = 0, tableY = 0, foeScale = 1, room = null, board = null;
+  let shownFoe = 0, shownMe = 0, inFlight = 0, shake = 0, flash = 0;
+  const sprites = new Map(), tweens = new Set();
+  let fin = null; // победный салют: { shown, rush }, пока летят остатки здоровья
+  let held = null, intro = null; // held: что показывать, пока монстр ходит (движок уже посчитал весь ход); intro: бой ждёт кнопки на карточке босса
+  // Время на ход. Идёт, только когда игрок может ходить: анимации, окна и свёрнутая игра не считаются.
+  const clock = { max: 0, left: 0, debt: 0, beat: 0 }, BLEED = 2; // BLEED: здоровья в секунду после срока
+  const turnTime = n => (g.has('thirst') ? 7 : n === 'daily' ? 12 : n <= 5 ? 0 : g.level.boss ? 10 : n <= 50 ? 12 : 10); // первые пять уровней без спешки
+  const rewind = () => { clock.left = clock.max; clock.debt = clock.beat = 0; };
+  function tick(dt) {
+    if (g && !menuOn && !map.on && !over && !$('dlg').classList.contains('on')) save.stat.sec += dt;
+    if (menuOn || map.on || !clock.max || !g.turns || busy || over || $('dlg').classList.contains('on')) return;
+    const was = clock.left; clock.left = Math.max(0, was - dt);
+    if (clock.left) { if (clock.left < 3 && Math.ceil(clock.left) < Math.ceil(was)) Sound.play('click'); return; }
+    if (was) { tip('Время вышло! Ходи, пока цело здоровье', 2500); clock.beat = 1; }
+    clock.debt += dt * BLEED; clock.beat += dt;
+    const n = Math.floor(clock.debt); if (n) { clock.debt -= n; g.bleed(n); shownMe = g.heroHp; shownFoe = g.enemyHp; hud(); }
+    if (clock.beat >= 1) { clock.beat = 0; const m = mePos(); say('-' + BLEED, m.x + 60, m.y - 8, 26, '#ff8d7a', .9); Sound.play('splat'); buzz(15); }
+    if (g.lost) { busy = true; picked = -1; down = null; mode = null; hint = null; defeat('Время на ход вышло, и здоровье растаяло. Полоска над полем показывает, сколько осталось.'); }
+  }
+  const met = new Set(); // боссы, чью карточку уже показали
+  let parts = [], beams = [], texts = [], flying = [];
+  // ox и tilt: отдача от попаданий, *v это скорости пружин, white: белая вспышка, dizzy: звёздочки над головой (секунды)
+  const CALM_FOE = { ox: 0, tilt: 0, oxv: 0, tiltv: 0, sxv: 0, syv: 0, white: 0, dizzy: 0 };
+  const foe = { t: 0, hit: 0, attack: 0, dy: 0, sx: 1, sy: 1, alpha: 1, rot: 0, lookX: 0, lookY: 1, ...CALM_FOE };
+  const spring = (p, to, dt) => { foe[p + 'v'] += ((to - foe[p]) * 260 - foe[p + 'v'] * 14) * dt; foe[p] += foe[p + 'v'] * dt; };
+  function smack(x, crit) { // монстра отбросило от точки попадания
+    const side = x < VW / 2 ? 1 : -1, k = calm ? .4 : 1;
+    foe.hit = 1; foe.white = .07; foe.sx = crit ? 1.24 : 1.16; foe.sy = crit ? .78 : .86;
+    foe.oxv = side * (crit ? 260 : 190) * k; foe.tiltv = side * (crit ? 1.9 : 1.4) * k;
+  }
+  // Стоп-кадр на сильном ударе: коротко и не чаще раза в 0,4 секунды.
+  let halt = 0, haltAgo = 9, glow = 0;
+  const freeze = ms => { if (!calm && !fin && haltAgo > .4) { halt = ms / 1000; haltAgo = 0; } };
+  let whites = {};
+  function whiteFoe(kind, pose) { // силуэт рисуем один раз на позу
+    const key = kind + pose; if (whites[key]) return whites[key];
+    const c = document.createElement('canvas'), p = c.getContext('2d'); c.width = c.height = 402; // 268 единиц: руки и оружие выходят за обычную рамку
+    p.setTransform(1.5, 0, 0, 1.5, 201, 366); Art.monster(p, kind, { t: 1, hit: +(pose === 'hit'), attack: +(pose === 'attack'), hp: 1, lookX: 0, lookY: 0, alpha: 1 });
+    p.setTransform(1, 0, 0, 1, 0, 0); p.globalCompositeOperation = 'source-in'; p.fillStyle = '#fff'; p.fillRect(0, 0, 402, 402);
+    return (whites[key] = c);
+  }
+
+  // ---------- анимации ----------
+  const EASE = {
+    out: k => 1 - (1 - k) ** 3, in: k => k * k, io: k => (k < .5 ? 2 * k * k : 1 - 2 * (1 - k) ** 2),
+    back: k => 1 + 2.7 * (k - 1) ** 3 + 1.7 * (k - 1) ** 2,
+    drop: k => k * k,
+    fall: k => (k < .8 ? (k / .8) ** 2 : 1 - .07 * Math.sin((k - .8) / .2 * Math.PI))
+  };
+  function tween(o, to, ms, ease = 'out', delay = 0) {
+    return new Promise(done => { tweens.add({ o, to, from: null, ms, ease: EASE[ease], at: -delay, done }); });
+  }
+  const wait = ms => tween({}, {}, ms);
+
+  // ---------- размеры ----------
+  function layout() {
+    const app = $('app').getBoundingClientRect();
+    VW = app.width; VH = app.height; dpr = Math.min(2, devicePixelRatio || 1);
+    const rest = $('top').offsetHeight + $('me').offsetHeight + $('boost').offsetHeight + (VH < 640 ? (g && (g.powers.length || task) ? 136 : 106) : 138);
+    const size = Math.max(200, Math.min(VW - 16, VH - rest));
+    $('field').style.width = $('field').style.height = size + 'px';
+    cell = (size - 8) / W;
+    cv.width = Math.round(VW * dpr); cv.height = Math.round(VH * dpr);
+    const f = $('field').getBoundingClientRect(), s = $('scene').getBoundingClientRect();
+    fx = f.left - app.left + 4; fy = f.top - app.top + 4;
+    tableY = s.bottom - app.top - 12;
+    foeScale = Math.min(1.25, (s.height - 14) / 232);
+    room = null; board = null;
+  }
+  const px = x => fx + (x + .5) * cell, py = y => fy + (y + .5) * cell;
+  const foePos = () => ({ x: VW / 2, y: tableY - 95 * foeScale });
+  const mePos = () => { const a = $('app').getBoundingClientRect(), m = $('me').getBoundingClientRect(); return { x: 40, y: m.top - a.top + m.height / 2 }; };
+
+  // ---------- спрайты ----------
+  function sync() { // приводит картинку к состоянию движка
+    const live = new Set();
+    g.cells.forEach((c, i) => {
+      if (!c) return;
+      live.add(c.id);
+      const s = sprites.get(c.id);
+      if (s) { s.cell = c; s.x = i % W; s.y = (i / W) | 0; s.top = -9; }
+      else sprites.set(c.id, { cell: c, x: i % W, y: (i / W) | 0, s: 1, a: 1, r: 0, top: -9 });
+    });
+    for (const id of sprites.keys()) if (!live.has(id)) sprites.delete(id);
+  }
+
+  // ---------- частицы ----------
+  function burst(x, y, color, n, power = 1) {
+    if (parts.length > 260) n = Math.min(n, 2);
+    for (let k = 0; k < n; k++) {
+      const a = rnd(0, 6.28), v = rnd(50, 210) * power;
+      parts.push({ x, y, vx: Math.cos(a) * v, vy: Math.sin(a) * v - 70 * power, r: rnd(2, 5.5) * power ** .4, color, life: rnd(.35, .75), t: 0 });
+    }
+  }
+  const DELA = 'px Dela, Rubik, sans-serif';
+  function say(text, x, y, size, color, life = .9, room = VW - 24) {
+    text = Lang.t(text);
+    ctx.font = '400 ' + size + DELA; const w = ctx.measureText(text).width, k = Math.min(1, room / w);
+    const t = { text, x, y, size: size * k, half: w * k / 2 + 8, color, life, t: 0, pop: 0, hold: 0 }; texts.push(t); return t;
+  }
+  const jolt = v => { if (!calm) shake = Math.max(shake, v); };
+  const buzz = ms => { if (save.fx && navigator.vibrate) navigator.vibrate(ms); };
+
+  // ---------- полоски ----------
+  function bar(root, v, max) {
+    const k = `scaleX(${Math.max(0, v / max)})`;
+    root.querySelector('i').style.transform = root.querySelector('s').style.transform = k;
+    root.querySelector('em').textContent = `${Math.max(0, Math.round(v))} / ${max}`;
+  }
+  function hud() {
+    bar($('foe'), shownFoe, g.enemyMax); bar($('me'), shownMe, g.heroMax);
+    const v = held || g, k = v.charge / g.chargeMax, pan = $('b-pan');
+    // перед ударом на полоске здоровья мигает кусок, который он снимет
+    const risk = !held && !over && g.timer === 1 ? Math.min(shownMe, g.nextHit) : 0, mark = $('risk'); mark.hidden = !(risk > 0); mark.style.left = (shownMe - risk) / g.heroMax * 100 + '%'; mark.style.width = risk / g.heroMax * 100 + '%';
+    pan.querySelector('i').style.setProperty('--k', Math.min(1, k) * 360 + 'deg');
+    if (k >= 1 && !pan.classList.contains('full')) Sound.play('ready');
+    pan.classList.toggle('full', k >= 1);
+    for (const [id, n] of [['ill-poison', v.poison], ['ill-lock', v.healLock], ['ill-grip', v.grip]]) { $(id).hidden = !n; $(id).querySelector('u').textContent = n || ''; }
+    const sk = $('skills'), names = task ? `${Lang.t(EVENTS[task.id][0])} ${task.have} / ${task.need}` : g.powers.map(p => Lang.t(skill(p, v))).join(' · ');
+    const n = num === 'run' && save.trip ? Object.values(save.trip.picks).reduce((x, y) => x + y, 0) : 0, bd = $('build'), made = n ? `${Lang.t('Сборка')} ${n}` : ''; bd.hidden = !n; if (bd.textContent !== made) bd.textContent = made;
+    sk.hidden = !names; sk.classList.toggle('done', !!task && task.have >= task.need); if (sk.textContent !== names) sk.textContent = names; 
+    for (const b of ['fork', 'pepper', 'shuffle']) {
+      $('b-' + b).querySelector('u').textContent = bag()[b];
+      $('b-' + b).classList.toggle('empty', !bag()[b]);
+      $('b-' + b).classList.toggle('sel', mode === b);
+    }
+  }
+
+  const RULE = { blast: 'сильны взрывы', chain: 'сильны цепочки', sweet: 'бьют пончики' };
+  function skill(p, v) { // название способности и её счёт
+    const n = POWERS[p][0];
+    return p === 'dodge' ? (v.dodge === 1 ? 'Сейчас увернётся' : 'Уворот через ' + (v.dodge - 1)) : p === 'thick' && v.thick ? n + ' ×' + v.thick : p === 'rule' && v.rule ? 'Желание: ' + RULE[v.rule] : p === 'tiers' ? 'Ярус ' + (v.tier + 1) + ' из 3' : n;
+  }
+
+  // ---------- еда летит в монстра ----------
+  // Число урона появляется с первым попаданием и растёт с каждым следующим.
+  function count(tally, damage) {
+    if (!tally || !damage || fin) return;
+    const f = foePos(); tally.sum += damage;
+    if (!tally.text) tally.text = say('-' + tally.sum, f.x + 74 * tally.side * foeScale, f.y - 34 * foeScale, Math.min(54, 24 + tally.all / 14), tally.crit ? '#ffe14d' : '#fff', .85);
+    tally.text.text = '-' + tally.sum; tally.text.pop = 1; tally.text.hold = .22;
+  }
+  function throwFood(e, x, y, tally) {
+    if (fin) e = { cell: e.cell }; // в салюте всё летит в счёт очков
+    const to = e.heal ? mePos() : foePos(), key = Art.keyOf(e.cell.sp ? { t: 'tile', c: Math.max(0, e.cell.c) } : e.cell);
+    inFlight++;
+    flying.push({
+      key, x0: x, y0: y, x1: to.x + (e.heal ? 0 : rnd(-38, 38) * foeScale), y1: to.y + (e.heal ? 0 : rnd(-45, 40) * foeScale),
+      bend: rnd(-90, 90), t: 0, ms: rnd(.3, .46), spin: rnd(-9, 9),
+      land(f) {
+        inFlight--;
+        if (fin) { fin.beat = 1; Sound.play('splat'); return burst(f.x1, f.y1, Art.COLORS[Math.max(0, e.cell.c)] || '#fff', 3, .7); }
+        if (e.heal) { shownMe = Math.min(g.heroMax, shownMe + e.heal); Sound.play('heal'); burst(f.x1, f.y1, '#ff9dbb', 4, .6); }
+        else if (e.blocked) { foe.sx = 1.12; foe.sy = .92; Sound.play('splat'); burst(f.x1, f.y1, '#ff9dbb', 4, .6); } // пончик съел монстр
+        else {
+          shownFoe = Math.max(g.floor, shownFoe - (e.damage || 0));
+          smack(f.x1, e.weak); count(tally, e.damage); if (e.weak) freeze(40);
+          Sound.play(e.weak ? 'crit' : 'splat');
+          burst(f.x1, f.y1, Art.COLORS[Math.max(0, e.cell.c)], e.weak ? 9 : 5, e.weak ? 1.2 : .9);
+        }
+        hud();
+      }
+    });
+  }
+  const landed = async () => { while (inFlight > 0) await wait(30); };
+
+  // ---------- показать волну ----------
+  const PRAISE = ['', '', 'Вкусно!', 'Сочно!', 'Объедение!', 'Пир горой!', 'Кухонный ураган!'];
+  async function showWave(w, combo) {
+    const STEP = 95, chain = Math.min(combo, 4), tally = { side: combo % 2 ? -1 : 1, sum: 0, all: w.damage, crit: w.weakHits, text: null };
+    if (!fin) { const s = save.stat; s.hit = Math.max(s.hit, w.damage); s.chain = Math.max(s.chain, combo + 1); s.made += w.created.length; }
+    note('make', w.created.length); if (combo >= 2) note('chain', combo === 2 ? 1 : 0); note('weak', w.weakHits);
+    for (let c = 0; c < 4; c++) note('f' + c, w.cleared.filter(e => e.cell.c === c && e.cell.sp !== RAINBOW).length);
+    let maxDelay = 0, last = 0;
+    if (combo && !fin) { jolt(chain * 2); buzz([0, 12, 18, 25, 25][chain]); }
+    if (combo >= 2) glow = 1;
+    // Когда лопается каждая клетка: ракета сметает ряд от себя к краям, бомба сначала раздувается.
+    const when = new Map(), fuse = new Map(), PREP = { bomb: 90, megaBomb: 90, all: 90 };
+    for (const b of w.blasts) {
+      if (b.kind === RAINBOW) continue;
+      const prep = PREP[b.kind] || 60, x = b.i % W, y = (b.i / W) | 0; fuse.set(b.i, { prep, at: b.delay * STEP });
+      for (const i of b.cells) {
+        const t = b.delay * STEP + prep + (PREP[b.kind] ? 0 : Math.min(140, 20 * Math.max(Math.abs(i % W - x), Math.abs(((i / W) | 0) - y))));
+        if (!when.has(i) || t < when.get(i)) when.set(i, t);
+      }
+    }
+    if (w.broke) shieldGone();
+    if (w.sip) { shownMe = Math.min(g.heroMax, shownMe + w.sip); hud(); }
+    if (w.cured) { const m = mePos(); Sound.play('heal'); burst(m.x + 30, m.y, '#a6e84a', 12); say('Яд снят!', m.x + 80, m.y - 8, 24, '#c8f57a', 1.2); hud(); }
+    if (w.dodged) { const f = foePos(); Sound.play('swap'); tween(foe, { rot: .5, dy: -30 }, 130).then(() => tween(foe, { rot: 0, dy: 0 }, 260, 'back')); say('Увернулся!', f.x, f.y + 34, 28, '#e2f0ff', 1.2); }
+    if (w.thick && w.damage) { const f = foePos(); say('Почти не почувствовал', f.x, f.y + 50, 20, '#d5f2a0', 1.1); }
+    if (w.lifted) { Sound.play('pan'); jolt(8); say('Крышка слетела!', VW / 2, fy + cell * 3, 26, '#ffd9a0', 1.1); hud(); }
+    for (const [n, word, color] of [[w.cursed, 'Проклятие', '#c9a0ff'], [w.pricked, 'Шипы', '#ffe14d']]) if (n) {
+      const m = mePos(); wait(260).then(() => { Sound.play('hurt'); shownMe -= n; hud(); burst(m.x + 30, m.y, color, 9); say(word + ' -' + n, m.x + 90, m.y - 8, 24, color, 1.1); });
+    }
+    if (w.guard && w.damage) { const f = foePos(); say('Бочка прикрывает', f.x, f.y + 50, 20, '#ffd9a0', 1.1); }
+    for (const i of w.torn) burst(px(i % W), py((i / W) | 0), '#ffb8d6', 6);
+    for (const i of w.freed) burst(px(i % W), py((i / W) | 0), '#f2cf7a', 6);
+    if (w.finished) { const f = foePos(); wait(300).then(() => { shownFoe = 0; hud(); Sound.play('crit'); say('Добивание!', f.x, f.y - 20, 38, '#ffe14d', 1.2); }); }
+    if (w.splash) { const m0 = mePos(), f = foePos(); inFlight++; flying.push({ key: 'tile:4', x0: m0.x + 40, y0: m0.y, x1: f.x, y1: f.y, bend: 60, t: 0, ms: .45, spin: 9, size: 1.5, trail: true, land() { inFlight--; shownFoe = Math.max(g.floor, shownFoe - w.splash); smack(f.x, true); count(tally, w.splash); Sound.play('crit'); burst(f.x, f.y, '#ff9dbb', 14, 1.3); hud(); } }); }
+    if (w.blocked) { const f = foePos(); say('Пончики не лечат', f.x, f.y + 50, 20, '#ffc4d6', 1.1); }
+    for (const b of w.blasts) {
+      const d = b.delay * STEP, x = b.i % W, y = (b.i / W) | 0; maxDelay = Math.max(maxDelay, b.delay);
+      wait(d + (b.kind === RAINBOW ? 0 : PREP[b.kind] || 60)).then(() => {
+        const row = k => beams.push({ kind: 'h', x, y: y + k, t: 0, life: .34 }), col = k => beams.push({ kind: 'v', x: x + k, y, t: 0, life: .34 });
+        if (b.kind === 'rocketH' || b.kind === 'cross') row(0);
+        if (b.kind === 'rocketV' || b.kind === 'cross') col(0);
+        if (b.kind === 'bigCross') [-1, 0, 1].forEach(k => { row(k); col(k); });
+        if (b.kind === BOMB || b.kind === 'megaBomb' || b.kind === 'all') {
+          const r = b.kind === BOMB ? 1.9 : b.kind === 'all' ? 8 : 3.4;
+          beams.push({ kind: 'ring', x, y, r, t: 0, life: .4 }); burst(px(x), py(y), '#ffb52e', 16, 1.6); jolt(r * 4); buzz(35); Sound.play('bomb'); freeze(b.kind === BOMB ? 60 : 90);
+          if (!calm && b.kind !== 'all') for (const s of sprites.values()) { // соседей отбрасывает волной
+            const dx = s.x - x, dy = s.y - y, far = Math.max(Math.abs(dx), Math.abs(dy)), edge = b.kind === BOMB ? 1 : 2;
+            if (far > edge && far < edge + 1.5) { s.bx = dx / far * .1; s.by = dy / far * .1; tween(s, { bx: 0, by: 0 }, 180, 'back'); }
+          }
+          if (b.kind === 'all') { flash = 1; Sound.play('rainbow'); }
+        } else if (b.kind === RAINBOW) { for (const i of b.cells) beams.push({ kind: 'line', x, y, x2: i % W, y2: (i / W) | 0, t: 0, life: .4 }); Sound.play('rainbow'); jolt(5); }
+        else { Sound.play('rocket'); jolt(b.kind === 'bigCross' ? 12 : 5); buzz(18); if (b.kind !== 'rocketH' && b.kind !== 'rocketV') freeze(90); }
+      });
+    }
+    for (const e of w.cleared) {
+      maxDelay = Math.max(maxDelay, e.delay);
+      const s = sprites.get(e.cell.id); if (!s) continue;
+      const at = Math.max(e.delay * STEP, when.get(e.i) || 0), f = fuse.get(e.i), n = w.created.find(c => c.from.includes(e.i)); last = Math.max(last, at);
+      if (f) tween(s, { s: f.prep > 60 ? 1.3 : .82 }, f.prep, 'out', f.at);
+      (n && !at ? tween(s, { x: n.i % W, y: (n.i / W) | 0, s: .75 }, 110, 'in') : tween(s, { s: f && f.prep > 60 ? 1.4 : 1.22 }, 70, 'out', at)).then(() => { // из четырёх и пяти сначала лепится усилялка
+        sprites.delete(e.cell.id);
+        burst(px(s.x), py(s.y), Art.COLORS[e.cell.c] || '#fff', [5, 6, 8, 10, 10][chain]);
+        if (e.cell.ice) { burst(px(s.x), py(s.y), '#d8f4ff', 6); Sound.play('wood'); }
+        if (!e.dud) throwFood(e, px(s.x), py(s.y), tally); // горчица и попкорн никуда не летят
+      });
+    }
+    // Усилялка, которой нечего взрывать, не пропадает: вылетает с поля и бьёт монстра.
+    for (const l of w.launches) {
+      maxDelay = Math.max(maxDelay, l.delay); inFlight++;
+      wait(l.delay * STEP + 60).then(() => {
+        const f = foePos(), x0 = px(l.i % W), y0 = py((l.i / W) | 0), dx = f.x - x0, dy = f.y - y0, kind = l.sp === BOMB ? BOMB : 'rocketV';
+        Sound.play('rocket'); burst(x0, y0, '#ffb52e', 10, 1.2);
+        flying.push({ key: `sp:${kind}:${Math.max(0, l.c)}`, x0, y0, x1: f.x, y1: f.y, bend: 0, t: 0, ms: .5, spin: kind === BOMB ? 9 : 0, rot: kind === BOMB ? 0 : Math.atan2(dx, -dy), size: 1.5, trail: true, land() {
+          inFlight--; shownFoe = Math.max(g.floor, shownFoe - l.damage); smack(rnd(0, VW), true); foe.hit = 1.3; count(tally, l.damage); freeze(60);
+          Sound.play('bomb'); jolt(11); buzz(35); burst(f.x, f.y, '#ff8c2e', 20, 1.6); hud();
+        } });
+      });
+    }
+    for (const b of w.boxes) {
+      const s = sprites.get(b.id); if (!s) continue;
+      wait(b.delay * STEP + 60).then(() => {
+        Sound.play('wood'); burst(px(s.x), py(s.y), '#c98542', b.hp > 0 ? 5 : 12, 1.1);
+        if (b.hp > 0) { s.r = .14; tween(s, { r: 0 }, 220, 'back'); } else sprites.delete(b.id);
+      });
+    }
+    if (!w.blasts.length) Sound.play('pop', combo);
+    for (const n of w.created) {
+      wait(110).then(() => {
+        const s = { cell: n.cell, x: n.i % W, y: (n.i / W) | 0, s: .2, a: 1, r: 0, top: -9 };
+        sprites.set(n.cell.id, s); tween(s, { s: 1.35 }, 130).then(() => tween(s, { s: 1 }, 150, 'io')); Sound.play('make'); buzz(12);
+        beams.push({ kind: 'halo', x: s.x, y: s.y, t: 0, life: .3 }); burst(px(s.x), py(s.y), '#ffe14d', 8);
+      });
+    }
+    if (w.thawed) wait(maxDelay * STEP + 160).then(() => thaw(w.thawed));
+    if (combo >= 2) say(PRAISE[Math.min(combo, PRAISE.length - 1)], VW / 2, fy + cell * 3.6, 34 + Math.min(combo, 7) * 2, '#fff3d6', .95);
+    await wait(Math.max(maxDelay * STEP + 210, last + 100, w.created.length ? 250 : 0));
+  }
+  function thaw(list) { // холодильник отдал еду
+    const f = foePos(); Sound.play('make'); say('Отдал еду!', f.x, f.y + 34, 24, '#b9f5e4', 1.1);
+    for (const { i, id } of list) {
+      const o = sprites.get(id), c = g.cells[i]; if (!o || !c) continue;
+      sprites.delete(id); burst(px(o.x), py(o.y), '#c9fff0', 8);
+      const s = { cell: c, x: o.x, y: o.y, s: .3, a: 1, r: 0, top: -9 }; sprites.set(c.id, s); tween(s, { s: 1 }, 260, 'back');
+    }
+  }
+  async function showFall(moves) {
+    const all = moves.map(m => {
+      let s = sprites.get(m.cell.id);
+      if (!s) { s = { cell: m.cell, x: m.x, y: m.from, s: 1, a: 1, r: 0, top: -9 }; sprites.set(m.cell.id, s); }
+      s.top = m.top;
+      return tween(s, { y: m.to }, 110 + 42 * (m.to - m.from), 'drop', m.x * 10).then(() => { s.q = 1; tween(s, { q: 0 }, 130, 'back'); });
+    });
+    await Promise.all(all); sync();
+  }
+  const spots = () => new Map([...sprites].map(([id, s]) => [id, { x: s.x, y: s.y }]));
+  const glide = (old, ms) => Promise.all([...sprites.values()].map(s => { // фишки едут со старых мест на новые
+    const o = old.get(s.cell.id), to = { x: s.x, y: s.y };
+    if (o) { s.x = o.x; s.y = o.y; }
+    return tween(s, to, ms, 'io');
+  }));
+  async function shuffleShow() {
+    const old = spots();
+    g.shuffle(); sync(); Sound.play('swap');
+    await glide(old, 380);
+  }
+  async function dizzyShow() { // движок уже перемешал поле, показываем водоворот
+    const me = run, c = (W - 1) / 2; Sound.play('rainbow');
+    if (!calm) {
+      await Promise.all([...sprites.values()].filter(s => s.cell.t !== 'box').map(s => tween(s, { x: c - (s.y - c) * .6, y: c + (s.x - c) * .6 }, 300, 'in')));
+      if (me !== run) return;
+    }
+    const old = spots(); sync(); Sound.play('swap');
+    await glide(old, 420);
+  }
+
+  // ---------- ход ----------
+  async function settle(first) {
+    const me = run;
+    if (first) await showWave(first, 0);
+    for (let combo = 1; me === run; combo++) {
+      await showFall(g.collapse());
+      if (me !== run) return;
+      const w = g.cascade(combo);
+      if (!w) break;
+      await showWave(w, combo);
+    }
+    if (me !== run) return;
+    await landed();
+    if (me !== run) return;
+    shownFoe = g.enemyHp; shownMe = g.heroHp; hud();
+    if (!g.won && !g.allMoves().length) { say('Перемешаем', VW / 2, fy + cell * 4, 34, '#fff3d6'); await shuffleShow(); }
+  }
+  function shieldGone() {
+    const f = foePos(); Sound.play('crit'); jolt(9);
+    burst(f.x, f.y, '#8fd8ff', 22, 1.6); say('Щит разбит!', f.x, f.y + 34, 24, '#c9efff', 1.1);
+  }
+  // Ход монстра. Возвращает, от чего упал герой, если не от удара.
+  async function enemyActs() {
+    const me = run, stop = async ms => { await wait(ms); return me !== run; };
+    held = { web: g.web, fog: g.fog, heat: g.heat, grip: g.grip, charge: g.charge, poison: g.poison, healLock: g.healLock, weak: g.weak, dodge: g.dodge, thick: g.thick, rule: g.rule, tier: g.tier, curse: g.curse, lid: g.lid, shield: g.shield, raging: g.raging, timer: 0, hide: new Set() };
+    const looks = new Map([...sprites].map(([id, s]) => [id, Art.keyOf(s.cell)]));
+    const a = g.enemyTurn(); if (a && a.parried) note('parry');
+    if (!a) { held = null; hud(); return ''; }
+    const thrown = a.thrown || [], exploded = a.exploded || [], hit = a.dmg !== undefined;
+    if (!hit) held.timer = g.timer;
+    if (!a.poison) held.poison = g.poison;
+    if (!a.healLock) held.healLock = g.healLock;
+    if (!a.grip) held.grip = g.grip;
+    if (!a.fog) held.fog = g.fog;
+    if (!a.curse) held.curse = g.curse;
+    if (!a.lid) held.lid = g.lid;
+    const ids = list => (list || []).filter(i => g.cells[i]).map(i => g.cells[i].id), ice = ids(a.frozen), fire = ids(a.fuses);
+    const glued = ids(a.glued), tangled = ids(a.tangled), mustard = ids(a.mustard), popcorn = ids(a.popcorn), inked = ids(a.inked);
+    for (const id of popcorn) { const s = sprites.get(id); if (s) s.key = looks.get(id); } // до броска показываем прежнюю еду
+    held.hide = new Set([...ice, ...fire, ...glued, ...tangled, ...mustard, ...popcorn, ...inked]);
+    // Ставит новую клетку туда, где на экране лежала старая. После dizzy cells уже в новом порядке, места берём у спрайтов.
+    const put = (oldId, i, size) => {
+      const o = sprites.get(oldId), c = g.cells[i]; sprites.delete(oldId);
+      if (!o || !c) return null;
+      const s = { cell: c, x: o.x, y: o.y, s: size, a: 1, r: 0, top: -9 };
+      sprites.set(c.id, s); return s;
+    };
+    const f = foePos(), m = mePos(); let line = 0;
+    const shout = (t, size, color) => say(t, f.x, f.y + 34 + 27 * line++, size, color, 1.3, VW - 190); // не налезают друг на друга и на таблички
+    const mark = (ids, color) => { for (const id of ids) { held.hide.delete(id); const s = sprites.get(id); if (s) { delete s.key; burst(px(s.x), py(s.y), color, 7); s.s = 1.25; tween(s, { s: 1 }, 260, 'back'); } } };
+
+    if (a.bitten) {
+      for (const s of sprites.values()) if (s.cell.minion) { s.s = 1.3; tween(s, { s: 1 }, 260, 'back'); }
+      Sound.play('splat'); shownMe -= a.bitten; hud(); say('Пельмени -' + a.bitten, m.x + 90, m.y - 8, 24, '#ffe6a8', 1.1);
+      if (await stop(380)) return '';
+    }
+    if (a.poisoned) {
+      Sound.play('splat'); shownMe -= a.poisoned; hud();
+      burst(m.x + 30, m.y, '#a6e84a', 9); say('-' + a.poisoned, m.x + 60, m.y - 8, 28, '#c8f57a', 1.1);
+      if (await stop(380)) return '';
+    }
+    for (const e of exploded) {
+      const s = put(e.id, e.i, .1); if (!s) continue;
+      const { x, y } = s; tween(s, { s: 1 }, 260, 'back', 120);
+      Sound.play('bomb'); jolt(8); buzz(35); beams.push({ kind: 'ring', x, y, r: 1.3, t: 0, life: .4 }); burst(px(x), py(y), '#ff8c2e', 14, 1.3);
+      shownMe -= e.dmg; hud(); say('-' + e.dmg, px(x), py(y), 32, '#ffb04a', 1.1);
+      if (await stop(380)) return '';
+    }
+    if (a.raged) {
+      held.raging = true; Sound.play('growl'); jolt(10); foe.sx = 1.25; foe.sy = 1.15; burst(f.x, f.y - 50 * foeScale, '#ff5a36', 18, 1.4);
+      shout('Разозлился!', 30, '#ff8d5a');
+      if (await stop(480)) return '';
+    }
+    if (a.crowd) {
+      Sound.play('growl'); jolt(9); foe.sx = 1.22; foe.sy = 1.12; shout(a.crowd === 1 ? 'Банда разозлилась!' : 'Все сразу!', 28, '#ffe14d'); say('Бьют чаще, но слабее', f.x, f.y + 62, 20, '#fff', 1.3); line++;
+      if (await stop(480)) return '';
+    }
+    if (a.tier) {
+      Sound.play('bomb'); jolt(12); held.weak = a.weak; held.tier = a.tier - 1; hud(); foe.sx = 1.25; foe.sy = .8; burst(f.x, f.y, '#ffd3e2', 26, 1.6);
+      shout(a.tier === 2 ? 'Первый ярус съеден!' : 'Последний ярус!', 26, '#ffd3e2'); say('Новая слабость', f.x, f.y + 62, 20, '#fff', 1.3); line++;
+      if (await stop(520)) return '';
+    }
+    if (a.egg) {
+      Sound.play('growl'); held.weak = a.weak; foe.sx = 1.2; foe.sy = 1.12; burst(f.x, f.y - 30, '#fff6d8', 16, 1.2);
+      shout(a.egg === 2 ? 'Второй брат!' : 'Третий брат!', 28, '#ffe14d'); say('Новая слабость', f.x, f.y + 62, 20, '#fff', 1.3); line++;
+      if (await stop(480)) return '';
+    }
+    if (a.web !== undefined) { held.web = g.web; Sound.play('splat'); burst(px(a.web % W), py((a.web / W) | 0), '#ffb8d6', 8); if (await stop(160)) return ''; }
+    if (hit) {
+      if (await stop(120)) return '';
+      Sound.play('growl');
+      await tween(foe, { attack: 1, dy: -34, sy: 1.15, sx: .92 }, 210); // замах, замер, бросок
+      if (await stop(70)) return '';
+      tween(foe, { dy: 46, sy: 1.22, sx: 1.25 }, 110, 'in'); beams.push({ kind: 'slash', x0: f.x, y0: f.y + 20, x1: m.x + 40, y1: m.y, t: 0, life: .24 });
+      if (await stop(110)) return '';
+      if (!calm && $('me').animate) $('me').animate([0, -5, 5, -4, 3, 0].map(x => ({ transform: `translateX(${x}px)` })), 200);
+      foe.sxv = foe.syv = 0; Sound.play('hurt'); jolt(14); buzz(60); flash = -1;
+      shownMe -= a.dmg; held.timer = g.timer; hud(); if (a.parried) shout('Удар ослаблен!', 26, '#c8f57a');
+      if (a.back) { shownFoe = Math.max(g.floor, shownFoe - a.back); hud(); foe.hit = 1; burst(f.x, f.y, '#ffe14d', 14, 1.3); say('Сдача -' + a.back, f.x, f.y - 30 * foeScale, 28, '#ffe14d', 1.2); }
+      if (g.clinched && g.heroHp === 10 && shownMe <= 0) { shownMe = 10; hud(); Sound.play('heal'); say('Второе дыхание!', VW / 2, fy + cell * 2.4, 32, '#ff9dbb', 1.5); }
+      say('-' + a.dmg, m.x + 60, m.y - 8, 34, '#ff8d7a', 1.1); burst(m.x + 30, m.y, '#ff6f91', 12);
+      tween(foe, { attack: 0, dy: 0, sx: 1, sy: 1 }, 320);
+    }
+    if (thrown.length) {
+      for (const i of thrown) { const o = [...sprites.values()].find(s => s.x === i % W && s.y === ((i / W) | 0)), s = o && put(o.cell.id, i, 2.4); if (s) tween(s, { s: 1 }, 260, 'in').then(() => Sound.play('wood')); }
+      if (await stop(270)) return '';
+    }
+    if (a.tease) { held.weak = a.weak; Sound.play('growl'); burst(f.x, f.y, '#e5372b', 16, 1.3); shout('Бей только этим!', 26, '#ff9d8a'); if (await stop(420)) return ''; }
+    if (a.weak !== undefined && !a.egg && !a.tease && !a.tier) { held.weak = a.weak; Sound.play('make'); shout('Новая слабость!', 24, '#ffe14d'); if (await stop(300)) return ''; }
+    if (a.shield) { held.shield = true; Sound.play('make'); shout('Щит!', 28, '#c9efff'); if (await stop(300)) return ''; }
+    if (a.ate) {
+      const eaten = sprites.get(a.ate.id), s = put(a.ate.id, a.ate.i, .1);
+      if (s) {
+        tween(s, { s: 1 }, 300, 'back', 200);
+        flying.push({ key: Art.keyOf(eaten.cell), x0: px(s.x), y0: py(s.y), x1: f.x, y1: f.y, bend: 0, t: 0, ms: .4, spin: 6, land() { Sound.play('growl'); foe.sx = 1.25; foe.sy = .85; shout('Ням!', 28, '#ffb52e'); } });
+        if (await stop(520)) return '';
+      }
+    }
+    if (ice.length) { Sound.play('make'); mark(ice, '#c9efff'); shout('Заморозка!', 26, '#c9efff'); if (await stop(340)) return ''; }
+    if (fire.length) { Sound.play('rocket'); mark(fire, '#ff8c2e'); shout('Поджог!', 26, '#ffb04a'); if (await stop(340)) return ''; }
+    if (a.stolen) {
+      const r = $('b-pan').getBoundingClientRect(), o = $('app').getBoundingClientRect(); held.charge = g.charge; hud();
+      flying.push({ key: 'icon:pan', x0: r.left - o.left + r.width / 2, y0: r.top - o.top, x1: f.x, y1: f.y, bend: -50, t: 0, ms: .55, spin: -6, land() { Sound.play('growl'); foe.sx = 1.2; foe.sy = .88; burst(f.x, f.y, '#f5a81c', 12); shout('Украл заряд!', 26, '#ffd25a'); } });
+      if (await stop(660)) return '';
+    }
+    if (a.healLock) { held.healLock = a.healLock; hud(); Sound.play('no'); shout('Лечения нет!', 26, '#ffc4d6'); if (await stop(340)) return ''; }
+    if (a.poison) { held.poison = a.poison; hud(); Sound.play('splat'); burst(m.x + 30, m.y, '#a6e84a', 14); shout('Яд!', 28, '#c8f57a'); if (await stop(340)) return ''; }
+    if (a.healed) {
+      shownFoe = Math.min(g.enemyMax, shownFoe + a.healed); hud(); Sound.play('heal');
+      burst(f.x, f.y, '#8fe36a', 16, 1.2); say('+' + a.healed, f.x, f.y - 40 * foeScale, 36, '#9df07a', 1.3);
+      if (await stop(400)) return '';
+    }
+    if (a.drained) {
+      shownFoe = Math.min(g.enemyMax, shownFoe + a.drained); Sound.play('heal'); hud();
+      for (let k = 0; k < 4; k++) flying.push({ key: 'icon:heart', x0: m.x + 20, y0: m.y, x1: f.x + rnd(-20, 20), y1: f.y, bend: rnd(-60, 60), t: 0, ms: .35 + k * .07, spin: 0, land() { foe.sx = 1.12; foe.sy = 1.08; burst(f.x, f.y, '#ff4d6d', 4); } });
+      say('+' + a.drained, f.x, f.y - 40 * foeScale, 36, '#ff9db0', 1.3);
+      if (await stop(480)) return '';
+    }
+    if (a.heat) { held.heat = a.heat; Sound.play('growl'); burst(f.x, f.y - 60 * foeScale, '#7a3d16', 16, 1.3); shout('Удар +' + a.heat, 26, '#ffc48a'); if (await stop(340)) return ''; }
+    if (a.grip) { held.grip = a.grip; hud(); Sound.play('no'); shout('Усилялки в захвате!', 24, '#ffc48a'); if (await stop(380)) return ''; }
+    for (const [list, color, word, tone] of [[glued, '#ffd24a', 'Сыр!', '#ffe88a'], [tangled, '#f2cf7a', 'Лапша!', '#ffe6a8'], [mustard, '#ffc400', 'Горчица!', '#ffe14d'], [popcorn, '#fff3cf', 'Попкорн!', '#fff3cf']])
+      if (list.length) { Sound.play('splat'); mark(list, color); shout(word, 28, tone); if (await stop(340)) return ''; }
+    if (a.barrel) {
+      const s = put(a.barrel.id, a.barrel.i, 2.4);
+      if (s) tween(s, { s: 1 }, 280, 'in').then(() => { Sound.play('wood'); jolt(6); });
+      shout('Спрятался за бочку!', 24, '#ffd9a0'); if (await stop(420)) return '';
+    }
+    if (a.swallowed && a.swallowed.length) {
+      for (const e of a.swallowed) {
+        const o = sprites.get(e.id); if (!o) continue;
+        flying.push({ key: Art.keyOf(o.cell), x0: px(o.x), y0: py(o.y), x1: f.x, y1: f.y, bend: rnd(-40, 40), t: 0, ms: .42, spin: 5, land() { foe.sx = 1.2; foe.sy = .88; } });
+        const s = put(e.id, e.i, .2); if (s) tween(s, { s: 1 }, 260, 'back');
+      }
+      Sound.play('growl'); shout('Проглотил!', 28, '#b9f5e4'); if (await stop(520)) return '';
+    }
+    if (inked.length) { Sound.play('splat'); mark(inked, '#2a1a3d'); shout('Чернила!', 28, '#d9c2ff'); if (await stop(340)) return ''; }
+    if (a.thick) { held.thick = a.thick; hud(); Sound.play('growl'); foe.sx = 1.25; foe.sy = 1.1; shout('Напряг пресс!', 26, '#d5f2a0'); if (await stop(340)) return ''; }
+    if (a.rule) { held.rule = a.rule; hud(); Sound.play('rainbow'); burst(f.x, f.y, '#6fc3ff', 18, 1.4); shout(RULE[a.rule][0].toUpperCase() + RULE[a.rule].slice(1) + '!', 26, '#bfe6ff'); if (await stop(480)) return ''; }
+    if (a.curse) { held.curse = a.curse; Sound.play('no'); for (const s of sprites.values()) if (s.cell.t === 'tile' && s.cell.c === a.curse.c && s.cell.sp !== RAINBOW) burst(px(s.x), py(s.y), '#a55cff', 4); shout('Проклятие!', 28, '#c9a0ff'); if (await stop(420)) return ''; }
+    if (a.lid) { held.lid = a.lid; Sound.play('pan'); jolt(12); burst(VW / 2, py(a.lid.y), '#d9803a', 16, 1.3); shout('Накрыл крышкой!', 26, '#ffc48a'); if (await stop(380)) return ''; }
+    for (const [list, word, tone] of [[a.minions, 'Пельмени, вперёд!', '#ffe6a8'], [a.melon, 'Арбуз с фитилём!', '#ffb04a']]) if (list && list.length) {
+      for (const e of list) { const s = put(e.id, e.i, 2.2); if (s) tween(s, { s: 1 }, 280, 'in').then(() => Sound.play('wood')); }
+      shout(word, 25, tone); if (await stop(420)) return '';
+    }
+    if (a.fog) { held.fog = a.fog; Sound.play('swap'); shout('Туман!', 28, '#eadcf2'); if (await stop(340)) return ''; }
+    if (a.sliced) {
+      beams.push({ kind: 'h', x: 0, y: a.sliced.y, t: 0, life: .4 }); Sound.play('rocket'); jolt(10); shout('Разрубил!', 30, '#fff');
+      for (const id of a.sliced.gone) { const s = sprites.get(id); if (!s) continue; burst(px(s.x), py(s.y), Art.COLORS[s.cell.c] || '#fff', 4); tween(s, { s: .2, r: 1.5 }, 200, 'in', s.x * 22).then(() => sprites.delete(id)); }
+      if (await stop(420)) return '';
+    }
+    if (a.pranked) { shout('Фокус!', 28, '#ffc4e0'); Sound.play('swap'); const old = spots(); sync(); await glide(old, 420); if (me !== run) return ''; }
+    if (a.sucked && a.sucked.length) {
+      shout('Торнадо!', 28, '#c8f57a'); Sound.play('rainbow'); jolt(7);
+      for (const id of a.sucked) { const s = sprites.get(id); if (s) burst(px(s.x), py(s.y), Art.COLORS[s.cell.c] || '#fff', 4); }
+      const old = spots(); sync();
+      for (const s of sprites.values()) if (!old.has(s.cell.id)) old.set(s.cell.id, { x: s.x < W / 2 ? -1 : W, y: s.y });
+      await glide(old, 420); if (me !== run) return '';
+    }
+    if (a.spun) { shout('Закрутил!', 28, '#e2f0ff'); Sound.play('swap'); const old = spots(); sync(); await glide(old, 420); if (me !== run) return ''; }
+    if (a.dizzy) { shout('Всё кругом!', 26, '#e2b8ff'); await dizzyShow(); if (me !== run) return ''; }
+    held = null; sync(); shownMe = g.heroHp; shownFoe = g.enemyHp; hud();
+    if (a.sliced || a.spun || a.sucked) { await settle(); if (me !== run) return ''; } // поле досыпается, тройки собираются
+    if (!g.lost && !g.won && !g.allMoves().length) { say('Перемешаем', VW / 2, fy + cell * 4, 34, '#fff3d6'); await shuffleShow(); if (me !== run) return ''; }
+    if (hit || g.lost) await stop(g.lost ? 450 : 140);
+    return hit ? '' : exploded.length ? (exploded[0].dmg > 12 ? 'Арбуз взорвался. Разбивай его, пока идёт отсчёт.' : 'Горящая фишка взорвалась. Собирай такие первыми.') : a.bitten && !a.poisoned ? 'Тебя закусали мелкие пельмени. Дави их тройками рядом.' : 'Тебя добил яд. Любой собранный пончик его снимает.';
+  }
+  async function riseShow() { // курица-гриль падает и встаёт
+    const me = run; if (!g.rise()) return;
+    Sound.play('bomb'); jolt(12); await tween(foe, { rot: 1.4, dy: 20 }, 380, 'in'); if (me !== run) return;
+    await wait(420); if (me !== run) return;
+    const f = foePos(); Sound.play('growl'); flash = .8; burst(f.x, f.y, '#ff8c2e', 26, 1.7); say('Ожила!', f.x, f.y + 34, 36, '#ffb04a', 1.4);
+    shownFoe = g.enemyHp; hud(); await tween(foe, { rot: 0, dy: 0 }, 420, 'back'); if (me !== run) return;
+    if (!g.allMoves().length) await shuffleShow();
+  }
+  const STUCK = {
+    ice: 'Фишка во льду не двигается. Собери её с соседями или взорви', glue: 'Сыр держит обе фишки. Собери или взорви одну из них',
+    tangle: 'Фишка в лапше. Собери тройку рядом', web: 'Паутина держит. Собери тройку рядом или взорви', grip: 'Усилялки в захвате, подожди пару ходов', lid: 'Ряд накрыт крышкой. Подожди или сбей её взрывом'
+  };
+  async function finishTurn(costsTurn) {
+    const me = run; await riseShow(); if (me !== run) return;
+    const why = !g.won && costsTurn ? await enemyActs() : '';
+    if (me !== run) return;
+    await riseShow(); if (me !== run) return;
+    if (g.won) return victory(g.turns + (costsTurn ? 1 : 0));
+    if (g.lost) return defeat(why);
+    keep();
+    busy = false; idle = 0; rewind(); replay();
+    if (g.charge >= g.chargeMax && teach('pan', 'Сковорода заряжена! Жми «Удар»: сильный урон, и монстр оглушён')) return;
+    if (g.timer === 1 && save.level > 3 && g.cells.some(c => c && c.sp)) teach('parry', 'Монстр замахнулся! Взорви усилялку этим ходом, и удар будет вдвое слабее');
+  }
+  // Две усилялки вместе: как называется то, что сейчас будет.
+  function duo(p, q) {
+    const n = s => +[p, q].includes(s), rockets = [p, q].filter(s => s !== BOMB && s !== RAINBOW).length;
+    return p === RAINBOW && q === RAINBOW ? 'Съесть всё!' : n(RAINBOW) ? (rockets ? 'Ракетный дождь!' : 'Дождь из бомб!') : rockets === 2 ? 'Крест-накрест!' : rockets ? 'Тройной залп!' : 'Большой бум!';
+  }
+  async function doSwap(a, b) {
+    if (busy || over || !g.cells[a] || !g.cells[b]) return;
+    const A = sprites.get(g.cells[a].id), B = sprites.get(g.cells[b].id), me = run;
+    if (g.cells[a].t === 'box' || g.cells[b].t === 'box') { Sound.play('no'); return; }
+    const why = g.stuck(a) || g.stuck(b);
+    if (why) {
+      Sound.play('no'); picked = -1; hint = null;
+      for (const [s, i] of [[A, a], [B, b]]) if (g.stuck(i)) { s.r = .16; tween(s, { r: 0 }, 260, 'back'); }
+      return tip(STUCK[why]);
+    }
+    busy = true; hint = null; picked = -1; tip('');
+    for (const t of [...tweens]) if (t.home) tweens.delete(t);
+    const pa = { x: a % W, y: (a / W) | 0 }, pb = { x: b % W, y: (b / W) | 0 }; // фишки могли быть чуть сдвинуты пальцем
+    Sound.play('swap');
+    const ok = g.canSwap(a, b);
+    tween(A, pb, 140, 'io'); await tween(B, pa, 140, 'io');
+    if (me !== run) return;
+    if (!ok) { Sound.play('no'); tween(A, pa, 140, 'io'); await tween(B, pb, 140, 'io'); busy = false; return replay(); }
+    const special = [g.cells[a].sp, g.cells[b].sp];
+    const both = special[0] && special[1], before = both && new Map([...sprites].map(([id, s]) => [id, Art.keyOf(s.cell)]));
+    const wave = g.playSwap(a, b);
+    if (both) say(duo(...special), VW / 2, tableY + 10, 38, '#ffe14d', 1);
+    if (both && special.includes(RAINBOW) && special[0] !== special[1]) { // леденец превращает еду у игрока на глазах
+      const { x, y } = special[0] === RAINBOW ? pb : pa, turned = [...sprites.values()].filter(s => s.cell.sp && Art.keyOf(s.cell) !== before.get(s.cell.id));
+      for (const s of turned) s.key = before.get(s.cell.id);
+      const gap = Math.min(70, 700 / (turned.length || 1));
+      await Promise.all(turned.map((s, k) => wait(k * gap).then(() => {
+        if (me !== run) return;
+        delete s.key; beams.push({ kind: 'line', x, y, x2: s.x, y2: s.y, t: 0, life: .3 }); burst(px(s.x), py(s.y), '#ffe14d', 5); Sound.play('pop', Math.min(8, k));
+        s.s = 1.4; return tween(s, { s: 1 }, 240, 'back');
+      })));
+      await wait(160); if (me !== run) return;
+    }
+    await settle(wave);
+    if (me === run) await finishTurn(true);
+  }
+
+  // ---------- задания ----------
+  // Событие боя: идёт и в задание уровня, и в задания дня.
+  const EVENTS = {
+    make: ['Усилялки', n => `Сделай усилялок: ${n}`, 'sp:rocketH:-1'], chain: ['Цепочки ×3', n => `Собери цепочек от ×3: ${n}`, 'icon:star'], weak: ['Слабость', n => `Собери еды, которой он боится: ${n}`, 'icon:broken'],
+    pan: ['Сковорода', n => `Ударь сковородой, раз: ${n}`, 'icon:pan'], parry: ['Защита', n => `Ослабь удары монстра, раз: ${n}`, 'icon:heart'],
+    win: ['', n => `Победи в боях: ${n}`, 'icon:cup'], boss: ['', n => `Победи боссов: ${n}`, 'icon:lock'],
+    f0: ['', n => `Собери помидоров: ${n}`, 'tile:0'], f1: ['', n => `Собери сыра: ${n}`, 'tile:1'], f2: ['', n => `Собери брокколи: ${n}`, 'tile:2'], f3: ['', n => `Собери рыбок: ${n}`, 'tile:3']
+  };
+  const TASK_COINS = 50, QUEST_COINS = 50, QUEST_ALL = 100, TASKS = [['make', 4], ['weak', 30], ['chain', 3], ['parry', 2], ['pan', 1]];
+  // Каждый третий обычный уровень просит что-то сделать по ходу боя.
+  const taskOf = n => { if (typeof n !== 'number' || n < 6 || n % 3 || n % 5 === 0) return null; const [id, need] = TASKS[(n / 3) % TASKS.length]; return { id, need, have: 0 }; };
+  let task = null, used = 0; // used: сколько усилялок из запаса потрачено в этом бою
+  const quests = {
+    today() {
+      if (!save.quests || save.quests.day !== today()) {
+        const d = today(), list = [['f' + d % 4, 60], [['make', 12], ['chain', 8], ['parry', 5]][d % 3], [['win', 3], ['boss', 1], ['pan', 4]][(d >> 1) % 3]];
+        save.quests = { day: d, list: list.map(([id, need]) => ({ id, need, have: 0, got: false })) };
+      }
+      return save.quests.list;
+    },
+    ready: () => save.level >= DAILY_FROM && quests.today().some(q => !q.got && q.have >= q.need)
+  };
+  function note(id, n = 1) {
+    if (!n || fin) return;
+    if (save.level >= DAILY_FROM) for (const q of quests.today()) if (q.id === id && q.have < q.need && (q.have = Math.min(q.need, q.have + n)) === q.need) wait(900).then(() => { if (!menuOn && !map.on) say('Задание дня готово!', VW / 2, fy + cell * 1.6, 26, '#ffe14d', 1.5); });
+    if (task && task.id === id && task.have < task.need) {
+      task.have = Math.min(task.need, task.have + n); hud();
+      if (task.have === task.need) { Sound.play('ready'); say('Задание выполнено!', VW / 2, fy + cell * 2.4, 30, '#ffe14d', 1.5); }
+    }
+  }
+  function todayCard() {
+    const list = quests.today(), fight = !daily.done(), again = () => { todayCard(); if (menuOn) plate(); };
+    dialog(`<h1>Сегодня</h1><ul class="shop">${list.map((q, i) => `<li data-icon="${EVENTS[q.id][2]}"><span><b>${EVENTS[q.id][1](q.need)}</b><small>${q.got ? 'Награда получена' : `${q.have} / ${q.need}`}</small></span>${q.got ? '' : `<button data-do="q${i}" data-icon="icon:coin" ${q.have < q.need ? 'disabled' : ''}>+${QUEST_COINS}</button>`}</li>`).join('')}</ul>
+      <p class="ver">${list.every(q => q.got) ? 'Все задания выполнены. Новые завтра.' : `За все три ещё ${QUEST_ALL} монет и усилялка`}</p>
+      ${fight ? '<button class="main" data-do="daily">Бой дня</button><button class="link" data-do="go">Закрыть</button>' : '<button class="main" data-do="go">Закрыть</button>'}`, {
+      go: close, daily: offerDaily,
+      ...Object.fromEntries(list.map((q, i) => ['q' + i, () => {
+        if (q.got || q.have < q.need) return;
+        q.got = true; earn(QUEST_COINS); Sound.play('ready'); buzz(15);
+        if (list.every(x => x.got)) { earn(QUEST_ALL); give(1); toast('Все задания дня выполнены'); }
+        store(); again();
+      }]))
+    });
+  }
+
+  // ---------- начатый бой ----------
+  // После каждого хода бой записывается целиком: его можно продолжить, даже если приложение закрыли.
+  const slot = n => (n === 'daily' ? 'daily' : 'level'), fights = () => save.fights || (save.fights = {});
+  function keep() {
+    const { level, rng, up, mods, ...state } = g, f = { n: num, day: dailyDay, kind: level.enemy.kind, up, state, used, task, revived };
+    if (num === 'run') { save.trip.fight = f; save.trip.hp = g.heroHp; } else fights()[slot(num)] = f;
+    store();
+  }
+  const forget = () => { if (num !== 'run') { delete fights()[slot(num)]; store(); } };
+  // Начатый бой уровня, к которому можно вернуться.
+  const begun = () => { const f = fights().level; return f && LEVELS[f.n - 1] && LEVELS[f.n - 1].enemy.kind === f.kind ? f : null; };
+
+  // Подсказка новичку: кнопка подпрыгивает, пока на неё не нажмут.
+  function teach(id, text) {
+    if ((save.taught = save.taught || {})[id]) return false;
+    save.taught[id] = true; store(); tip(text, 7000); $('b-' + id)?.classList.add('teach'); return true;
+  }
+
+  // ---------- бустеры ----------
+  async function panHit() {
+    if (busy || over || g.charge < g.chargeMax) { if (g.charge < g.chargeMax) tip('Собирай еду, чтобы зарядить сковороду'); return; }
+    busy = true; mode = null; const me = run, r = g.pan(), f = foePos(); $('b-pan').classList.remove('teach');
+    note('pan'); hud();
+    const p = { x: VW + 60, y: tableY, r: 1.2 };
+    beams.push({ kind: 'pan', p, t: 0, life: .62 });
+    await tween(p, { x: f.x + 46, y: f.y - 20, r: -.7 }, 260, 'in');
+    if (r.broke) shieldGone();
+    if (r.thawed) thaw(r.thawed);
+    Sound.play('pan'); jolt(18); buzz(70); flash = .7;
+    smack(f.x + 40, true); foe.hit = 1.6; foe.sx = 1.35; foe.sy = .62; foe.dizzy = 1.1; freeze(110); burst(f.x, f.y - 20, '#ffe14d', 26, 1.8);
+    tween(p, { x: VW + 110, y: f.y - 170, r: 2.4 }, 240, 'in', 60); // сковорода не заслоняет монстра
+    shownFoe = g.enemyHp; hud(); say('-' + r.damage, f.x - 84 * foeScale, f.y - 30 * foeScale, 46, '#ffe14d', 1.2);
+    if (r.healed) { shownMe = Math.min(g.heroMax, shownMe + r.healed); hud(); Sound.play('heal'); const m0 = mePos(); burst(m0.x + 30, m0.y, '#ff9dbb', 10); say('+' + r.healed, m0.x + 60, m0.y - 8, 28, '#ffb3c8', 1.1); }
+    if (r.stun || r.cooled) say(r.cooled ? 'Остыл: удар снова слабый' : 'Оглушён: атака позже', f.x, tableY + 12, 20, '#fff', 1.3);
+    await wait(520);
+    if (me === run && r.thawed) await settle();
+    if (me === run) finishTurn(false);
+  }
+  // В забеге запас свой: по одной усилялке каждого вида, чтобы все начинали одинаково.
+  const MAX_USED = 3, bag = () => (num === 'run' && save.trip ? save.trip.boost : save.boost);
+  function choose(name) {
+    if (busy || over) return;
+    if (!bag()[name]) return num === 'run' ? tip('Закончились. В забеге их даёт «Запасной набор»') : left('boost') && !busy && !over ? refill(name) : tip('Закончились. Новые дают за победы');
+    if (num !== 'run' && used >= MAX_USED) return tip(`Больше ${MAX_USED} усилялок за бой нельзя`);
+    $('b-' + name).classList.remove('teach');
+    if (name === 'shuffle') return useBoost(name, -1);
+    mode = mode === name ? null : name; hud();
+    tip(mode === 'fork' ? 'Вилка выбьет ряд и столбец' : mode === 'pepper' ? 'Выбери еду, она станет бомбой' : '');
+  }
+  async function useBoost(name, i) {
+    const me = run; busy = true;
+    if (name === 'pepper') {
+      if (!g.usePepper(i)) { busy = false; return tip('Нужна обычная еда'); }
+      const s = sprites.get(g.cells[i].id); s.s = .4; Sound.play('make'); burst(px(s.x), py(s.y), '#ff4b33', 10); tween(s, { s: 1 }, 280, 'back');
+    }
+    bag()[name]--; used++; store(); mode = null; tip(''); hud();
+    if (name === 'fork') await settle(g.useFork(i));
+    if (name === 'shuffle') await shuffleShow();
+    if (me === run) finishTurn(false);
+  }
+
+  // ---------- ввод ----------
+  let down = null, queued = null; // down.lean: на сколько клеток палец оттянул фишку; queued: свайп, сделанный под конец анимации
+  const grab = { id: 0, k: 0 };
+  function replay() {
+    const q = queued; queued = null;
+    if (q && performance.now() - q.at < 350 && !$('dlg').classList.contains('on') && [q.a, q.b].every((i, k) => g.cells[i] && g.cells[i].id === q.ids[k])) doSwap(q.a, q.b);
+  }
+  function home(i) { // вернуть оттянутую фишку на место
+    const s = i >= 0 && g.cells[i] && sprites.get(g.cells[i].id); if (!s) return;
+    tweens.add({ o: s, to: { x: i % W, y: (i / W) | 0 }, from: null, ms: 160, ease: EASE.back, at: 0, home: true, done() {} });
+  }
+  // Сдвигает спрайты туда, где их держит палец: дальше их подхватит обмен или возврат.
+  function settleLean() {
+    const l = down && down.lean; if (!l) return null;
+    for (const [i, k] of [[l.a, 1], [l.b, -.4]]) { const s = i >= 0 && g.cells[i] && g.cells[i].t !== 'box' && sprites.get(g.cells[i].id); if (s) { s.x = i % W + l.dx * k; s.y = ((i / W) | 0) + l.dy * k; } }
+    return l;
+  }
+  const cellAt = e => {
+    const r = cv.getBoundingClientRect(), x = Math.floor((e.clientX - r.left - fx) / cell), y = Math.floor((e.clientY - r.top - fy) / cell);
+    return x >= 0 && y >= 0 && x < W && y < H ? { x, y, i: y * W + x } : null;
+  };
+  cv.addEventListener('pointerdown', e => {
+    Sound.start(); idle = 0; hint = null; if (fin) fin.rush = 4; // нетерпеливым салют быстрее
+    if (over) return;
+    const c = cellAt(e); if (!c) return;
+    if (busy) { if (!mode && !fin) down = { ...c, px: e.clientX, py: e.clientY }; return; }
+    if (mode) return void useBoost(mode, c.i);
+    if (picked >= 0 && Math.abs(picked % W - c.x) + Math.abs(((picked / W) | 0) - c.y) === 1) { const p = picked; picked = -1; return void doSwap(p, c.i); }
+    picked = c.i; down = { ...c, px: e.clientX, py: e.clientY }; grab.id = g.cells[c.i] && g.cells[c.i].t === 'tile' ? g.cells[c.i].id : 0;
+  });
+  addEventListener('pointermove', e => {
+    if (!down || over || !g) return;
+    const dx = e.clientX - down.px, dy = e.clientY - down.py;
+    const side = Math.abs(dx) > Math.abs(dy), far = Math.max(Math.abs(dx), Math.abs(dy)) / cell;
+    if (!busy) {
+      const m = Math.min(.45, far), nx = down.x + (side ? Math.sign(dx) : 0), ny = down.y + (side ? 0 : Math.sign(dy)), stiff = g.cells[down.i] && (g.cells[down.i].t === 'box' || g.stuck(down.i)) ? .15 : 1;
+      down.lean = { a: down.i, b: nx >= 0 && ny >= 0 && nx < W && ny < H ? ny * W + nx : -1, dx: side ? Math.sign(dx) * m * stiff : 0, dy: side ? 0 : Math.sign(dy) * m * stiff };
+    }
+    if (far < .35) return;
+    const x = down.x + (Math.abs(dx) > Math.abs(dy) ? Math.sign(dx) : 0), y = down.y + (Math.abs(dx) > Math.abs(dy) ? 0 : Math.sign(dy)), from = down.i;
+    const l = settleLean(), to = x >= 0 && y >= 0 && x < W && y < H ? y * W + x : -1;
+    down = null; picked = -1;
+    if (busy) { if (to >= 0 && g.cells[from] && g.cells[to]) queued = { a: from, b: to, ids: [g.cells[from].id, g.cells[to].id], at: performance.now() }; return; }
+    if (to >= 0) doSwap(from, to);
+    if (!busy && l) { home(l.a); home(l.b); }
+  });
+  for (const t of ['pointerup', 'pointercancel']) addEventListener(t, () => { const l = !busy && settleLean(); down = null; if (l) { home(l.a); home(l.b); } });
+  $('b-pan').onclick = () => { Sound.start(); panHit(); };
+  for (const b of ['fork', 'pepper', 'shuffle']) $('b-' + b).onclick = () => { Sound.start(); choose(b); };
+  $('build').onclick = () => { if (busy || over) return; Sound.start(); Sound.play('click'); buildCard(); };
+  $('skills').onclick = () => { Sound.start(); Sound.play('click'); if (task) return tip(task.have < task.need ? EVENTS[task.id][1](task.need) + `. Награда: ${TASK_COINS} монет` : 'Задание выполнено, победи и забери монеты', 5000); tip(g.powers.map(p => POWERS[p][0] + '. ' + POWERS[p][1]).join(' '), 7000); };
+  $('m-gear').append(icon('icon:gear')); $('m-gear').onclick = () => { Sound.start(); Sound.play('click'); settings(); };
+  $('pause').onclick = () => { Sound.start(); Sound.play('click'); pauseMenu(); Update.check(); };
+
+  // ---------- подсказки и окна ----------
+  let tipTimer;
+  function tip(text, ms = 3500) { const t = $('tip'); clearTimeout(tipTimer); t.classList.toggle('on', !!text); if (text) { t.textContent = Lang.t(text); tipTimer = setTimeout(() => t.classList.remove('on'), ms); } }
+  function icon(key, size = 96) { const c = document.createElement('canvas'); c.width = c.height = size; c.getContext('2d').drawImage(Art.sprite(key, size), 0, 0); return c; }
+  const CLIP = '<div class="clip"></div>', FOE = '<canvas class="foe" width="440" height="400"></canvas>';
+  // Любое окно это чек с рваным краем. crest: что торчит над ним (зажим, морда монстра, звёзды).
+  function dialog(html, acts, crest = CLIP) {
+    const card = $('card'), paper = $('paper'); portrait = crest.includes('foe'); paper.innerHTML = Lang.html(html); $('crest').innerHTML = crest;
+    card.classList.toggle('stars-on', crest.includes('stars'));
+    card.querySelectorAll('[data-icon]').forEach(e => e.prepend(icon(e.dataset.icon)));
+    paper.querySelectorAll('[data-do]').forEach(b => { b.onclick = () => { Sound.start(); Sound.play('click'); acts[b.dataset.do](b); }; });
+    $('dlg').classList.add('on'); paper.scrollTop = 0; (paper.querySelector('.main') || paper.querySelector('button'))?.focus({ preventScroll: true });
+    paper.querySelectorAll('[data-face]').forEach(e => e.prepend(face(e.dataset.face, false, 1)));
+    if (portrait) cardFoe();
+  }
+  let portrait = false; // морда монстра уже видна над чеком, на кухне её не дублируем
+  const reward = (name, gifts) => `<div class="reward"><span>${name}</span>${gifts}</div>`;
+  const line = (name, value) => `<div class="line"><span>${name}</span><b>${value}</b></div>`;
+  const toggle = (id, name, on) => `<button class="tog" role="switch" aria-checked="${on}" data-do="${id}" data-icon="icon:${id === 'fx' ? 'sound' : 'music'}"><span>${name}</span><i></i></button>`;
+  const close = () => { portrait = false; $('dlg').classList.remove('on'); paused = false; };
+
+  let paused = false;
+  // Короткое сообщение поверх любого экрана.
+  let toastTimer;
+  function toast(text, ms = 3000) { const t = $('toast'); clearTimeout(toastTimer); t.textContent = Lang.t(text); t.classList.add('on'); toastTimer = setTimeout(() => t.classList.remove('on'), ms); }
+
+  // Загрузочный экран: еда на полке проявляется по мере загрузки картинок.
+  const boot = {
+    on: true,
+    step(k) { document.querySelectorAll('#boot img').forEach((im, i) => im.classList.toggle('in', k >= (i + 1) / 5)); },
+    show(text) { boot.on = true; $('boot').querySelector('p').textContent = Lang.t(text); boot.step(1); $('boot').classList.remove('off'); },
+    hide() { boot.on = false; $('boot').classList.add('off'); }
+  };
+  const upgrade = () => { boot.show('Ставлю обновление'); Update.apply().catch(() => { boot.hide(); toast('Обновление не встало, скачиваю ещё раз'); Update.check(true); }); };
+
+  // «Назад» на Android ведёт на шаг наружу: окно, карта, пауза, меню. Из меню выходим вторым нажатием.
+  const droid = self.Capacitor && self.Capacitor.isNativePlatform && self.Capacitor.isNativePlatform() && self.Capacitor.Plugins && self.Capacitor.Plugins.App;
+  const quit = () => { store(); if (droid) droid.exitApp(); };
+  let backAt = -1e9;
+  function goBack() {
+    if (boot.on) return;
+    if ($('dlg').classList.contains('on')) {
+      if (intro && !menuOn && !map.on) return menu(); // карточка босса: бой ещё не начат и подождёт
+      const p = $('paper'); (p.querySelector('[data-do=menu]') || p.querySelector('[data-do=go]') || p.querySelector('.main')).click(); return;
+    }
+    if (map.on) return $('m-back').click();
+    if (!menuOn) return alive() ? pauseMenu() : menu();
+    if (performance.now() - backAt < 3000) return quit();
+    backAt = performance.now(); toast('Нажми «назад» ещё раз, чтобы выйти');
+  }
+  if (droid) droid.addListener('backButton', goBack);
+
+  let told = '';
+  Update.onChange = () => { if (Update.ready && told !== Update.ready.version) { told = Update.ready.version; if (!menuOn && !paused) toast('Скачана новая версия. Обновить можно в меню', 5000); } if (paused) (paused === 'set' ? settings : pauseMenu)(); if (menuOn) plate(); };
+  const upButton = () => (Update.ready ? `<button class="up" data-do="update">Обновить игру до ${Update.ready.version}</button>` : '');
+  const togs = () => `<div class="togs">${toggle('music', 'Музыка', save.music)}${toggle('fx', 'Звуки', save.fx)}</div>`;
+  const flip = (k, again) => () => { save[k] = Sound.on[k] = !save[k]; Sound.apply(); store(); again(); };
+  const version = () => `<p class="ver">Версия ${GAME_VERSION}${Update.status ? '. ' + Update.status : ''}</p>`;
+  function pauseMenu() {
+    paused = true;
+    dialog(`<h1>Пауза</h1>${upButton()}<button class="main" data-do="go">Играть дальше</button>
+      <div class="row"><button data-do="levels">Карта</button><button data-do="help">Как играть</button></div>
+      ${togs()}<button data-do="menu">Главное меню</button><button class="link" data-do="again">${num === 'run' ? 'Закончить забег' : 'Начать бой заново'}</button>${version()}`, {
+      update: upgrade,
+      go: close, help, levels, menu, again: () => (num === 'run' ? sure() : startLevel(num)),
+      music: flip('music', pauseMenu), fx: flip('fx', pauseMenu)
+    });
+  }
+  const TONGUE = { uk: 'Українська', en: 'English', ru: 'Русский' };
+  const speak = l => () => { Lang.set(l); if (g) { signs(); hud(); } if (menuOn) plate(); settings(); };
+  function settings() {
+    paused = 'set';
+    dialog(`<h1>Настройки</h1>${togs()}<div class="langs" role="group" aria-label="Язык">${Lang.LANGS.map(l => `<button data-do="${l}" aria-pressed="${Lang.now === l}">${TONGUE[l]}</button>`).join('')}</div>${upButton() || (Update.native ? '<button data-do="check">Проверить обновление</button>' : '')}<button data-do="help">Как играть</button><button class="main" data-do="go">Готово</button>
+      <button class="link" data-do="all">${save.all ? 'Вернуть обычный порядок уровней' : 'Открыть все уровни'}</button>${version()}`, {
+      uk: speak('uk'), en: speak('en'), ru: speak('ru'),
+      go: close, help, update: upgrade, check: () => Update.check(true), music: flip('music', settings), fx: flip('fx', settings),
+      all: () => { save.all = !save.all; store(); save.all ? levels() : settings(); } // TODO: только для теста, убрать перед Google Play
+    });
+  }
+
+  // ---------- главное меню ----------
+  // Бой под меню замирает и ждёт: из паузы можно выйти в меню и вернуться в тот же бой.
+  let menuOn = false, menuRoom = null, crew = [];
+  const mv = $('mv'), mctx = mv.getContext('2d');
+  const next = () => Math.min(save.level, LEVELS.length), alive = () => g && !over;
+  const place = n => (n === 'daily' ? 'Бой дня' : n === 'run' ? 'Босс ' + (save.trip.beaten + 1) : (LEVELS[n - 1].boss ? 'Босс ' : 'Уровень ') + n);
+  function menu() {
+    close(); tip(''); menuOn = true; $('menu').classList.add('on'); Sound.music('menu');
+    const lead = alive() ? g.level.enemy.kind : LEVELS[(begun() ? begun().n : next()) - 1].enemy.kind, rest = [...new Set(LEVELS.slice(0, 24).filter(l => !l.boss).map(l => l.enemy.kind))].filter(k => k !== lead);
+    const a = Math.floor(Math.random() * rest.length); crew = [lead, rest[a], rest[(a + 1 + Math.floor(Math.random() * (rest.length - 1))) % rest.length]];
+    plate();
+    if (save.welcome) {
+      const n = save.welcome; save.welcome = 0; store();
+      dialog(`<h1>Теперь есть прокачка</h1><p>За уровни, которые ты уже прошёл, тебе положены монеты. Монстры стали крепче, так что не копи их.</p>${money(n)}
+        <button class="main" data-do="shop">К прокачке</button><button class="link" data-do="go">Потом</button>`, { shop: () => shop(), go: close });
+    }
+  }
+  function plate() {
+    const old = !alive() && begun(), n = alive() ? num : old ? old.n : next(), p = $('plate'), ready = daily.open() && !daily.done();
+    p.innerHTML = Lang.html(`${upButton()}<button class="main" data-do="play">${alive() || old ? 'Вернуться в бой' : 'Играть'}<small>${place(n)}. ${Art.NAMES[crew[0]]}</small></button>
+      <div class="row"><button data-do="run" data-icon="icon:run"><span>Забег<small>${!runOpen() ? `С ${RUN_FROM}-го уровня` : save.trip ? 'Продолжить' : 'Рекорд ' + (save.tripBest || 0)}</small></span></button>
+      <button data-do="levels" data-icon="icon:star"><span>Карта<small>Звёзд ${starSum()}</small></span></button></div>
+      <div class="row four"><button data-do="daily" class="${daily.open() ? '' : 'shut'}${quests.ready() ? 'buy' : ''}">Сегодня</button><button data-do="shop" data-icon="icon:coin" class="${canBuy() ? 'buy' : ''}">Прокачка</button>
+      <button data-do="book" data-icon="icon:book">Монстры</button><button data-do="records" data-icon="icon:cup">Рекорды</button></div>${droid ? '<button class="link" data-do="quit">Выйти из игры</button>' : ''}`);
+    p.querySelectorAll('[data-icon]').forEach(e => e.prepend(icon(e.dataset.icon)));
+    p.querySelector('[data-do=run]').classList.toggle('shut', !runOpen());
+    p.querySelector('[data-do=daily]').prepend(face(daily.level().enemy.kind, !ready));
+    const acts = { update: upgrade, quit, play: () => (alive() ? resume() : old ? startLevel(old.n, true) : startLevel(next())), levels, daily: () => (daily.open() ? todayCard() : toast(`Откроется с ${DAILY_FROM}-го уровня`)), run: () => (runOpen() ? tripCard() : toast(`Откроется с ${RUN_FROM}-го уровня`)), records, shop: () => shop(), book: () => book() };
+    p.querySelectorAll('[data-do]').forEach(b => { b.onclick = () => { Sound.start(); Sound.play('click'); acts[b.dataset.do](); }; });
+  }
+  // ---------- награды за рекламу ----------
+  let watching = false;
+  const watch = (place, prize) => async () => {
+    if (watching) return;
+    watching = true; const ok = await Ads.show(place).catch(() => false); watching = false;
+    if (ok) prize(); else toast('Ролик не показался. Попробуй позже');
+  };
+  // Сундук и усилялки можно взять три раза в день.
+  const PER_DAY = 3, CHEST_COINS = 100;
+  const left = k => PER_DAY - (save.free && save.free.day === today() && save.free[k] || 0);
+  const take = k => { if (!save.free || save.free.day !== today()) save.free = { day: today() }; save.free[k] = (save.free[k] || 0) + 1; };
+  function refill(name) {
+    dialog(`<div class="gifts"><span data-icon="icon:${name}">×1</span></div><h1>Закончились</h1><p>Возьми одну штуку и продолжай бой.</p>${line('Осталось сегодня', left('boost'))}
+      <button class="main" data-do="take">Взять</button><button class="link" data-do="go">Не надо</button>`, { go: close, take: watch('boost', () => { take('boost'); save.boost[name]++; store(); hud(); Sound.play('ready'); close(); }) });
+  }
+
+  // ---------- забег ----------
+  // Правила и усиления в run.js. save.trip: начатый забег, его можно закрыть и продолжить с того же хода.
+  const RUN_FROM = 10, runOpen = () => save.level >= RUN_FROM || save.all || !!save.trip;
+  const start = () => { save.trip = { ...Run.fresh((Math.random() * 2 ** 31) | 0), boost: { fork: 1, pepper: 1, shuffle: 1 } }; store(); choice(); };
+  function tripCard() {
+    const t = save.trip;
+    dialog(`<h1>Забег</h1><p>Боссы идут один за другим, и здоровье между боями почти не восстанавливается. После каждой победы берёшь усиление и решаешь, к кому идти: к обычному боссу или к злому, за которого награда лучше.</p><p>Десятый босс финальный. Прокачка здесь не действует, все начинают одинаково.</p>
+      ${line('Рекорд, боссов', save.tripBest || 0)}${t ? line('Сейчас побеждено', t.beaten) : ''}<button class="main" data-do="go">${t ? 'Продолжить' : 'Начать забег'}</button>${t ? '<button data-do="new">Закончить забег</button>' : ''}<button class="link" data-do="menu">Главное меню</button>`, {
+      menu, new: sure, go() { if (!t) return start(); if (alive() && num === 'run') return resume(); if (t.dead) return tripEnd(); if (t.offer) return choice(); startLevel('run'); }
+    });
+  }
+  function sure() {
+    dialog(`<h1>Закончить забег?</h1><p>Усиления пропадут, монеты за побеждённых боссов останутся.</p><button class="main" data-do="go">Играть дальше</button><button data-do="end">Закончить забег</button>`, { go: () => (menuOn ? tripCard() : pauseMenu()), end: tripEnd });
+  }
+  const RARE = ['Обычное', 'Редкое', 'Особое'];
+  const icons = t => { const list = Object.entries(t.picks); return list.length ? `<div class="gifts picks">${list.map(([id, n]) => `<span data-icon="${Run.PERKS[id].icon}" aria-label="${Run.PERKS[id].name}">${n > 1 ? '×' + n : ''}</span>`).join('')}</div>` : ''; };
+  // Карточку сначала выбирают, потом берут: случайное нажатие ничего не портит. Со второго боя тут же решают, к какому боссу идти.
+  function choice() {
+    const t = save.trip, calmFoe = Run.foe(t, LEVELS, false).enemy, last = t.beaten === Run.FINAL - 1, doors = t.beaten > 0 && !last, wild = doors && Run.foe(t, LEVELS, true).enemy; let sel = ''; if (num === 'run') over = true;
+    const swaps = t.swaps || 0, title = t.beaten === Run.FINAL ? 'Забег пройден!' : t.beaten ? 'Выбери усиление' : 'С чем начнёшь?';
+    const mark = id => { const p = Run.PERKS[id], own = t.picks[id], n = p.tag ? Run.count(t, p.tag) : 0; return own ? ' · <span>Уже есть</span>' : n && n < 3 ? ` · <span>${Run.SETS[p.tag].name}</span> ${n + 1} / 3` : n ? ' · <span>Сочетается</span>' : ''; };
+    const perk = id => { const p = Run.PERKS[id], r = p.rare || 0; return `<button class="perk r${r}" data-do="${id}" data-icon="${p.icon}"><span><b>${p.name}</b><small>${p.text}</small><em><span>${RARE[r]}</span>${mark(id)}</em></span></button>`; };
+    const door = (e, id, word) => `<button class="door" data-do="${id}" data-face="${e.kind}"><span><b>${word}</b><i data-icon="tile:${e.weak}">×2</i></span><small>${Art.NAMES[e.kind]}</small></button>`;
+    dialog(`<div class="no">${t.beaten ? `<span>Боссов побеждено</span><span>${t.beaten}</span>` : '<span>Забег</span>'}</div><h1>${title}</h1>${t.beaten === Run.FINAL ? '<p>Плюс 300 монет в конце. Дальше боссы идут без конца, пока хватит сил.</p>' : ''}
+      ${t.beaten ? line('Здоровье', t.hp + ' / ' + Run.max(t)) : ''}${doors ? `<div class="doors">${door(calmFoe, 'calm', 'Обычный')}${door(wild, 'wild', 'Злой')}</div><p class="ver" id="deal"></p>` : `<div class="rival" data-face="${calmFoe.kind}"><span><b>${Art.NAMES[calmFoe.kind]}</b>${last ? 'Финальный босс' : t.beaten ? 'Следующий босс' : 'Первый босс'}</span><i data-icon="tile:${calmFoe.weak}">×2</i></div>`}
+      ${t.offer.map(perk).join('')}<button class="main" data-do="take" disabled>Взять</button>${swaps || !t.rerolled ? `<button data-do="other">Другие три${swaps > 1 ? ' ×' + swaps : ''}</button>` : ''}<button class="link" data-do="menu">Главное меню</button>`, {
+      menu, take() { if (!t.offer || !sel) return; Run.pick(t, sel); store(); Sound.play('ready'); startLevel('run'); },
+      other: swaps ? () => { Run.reroll(t); store(); choice(); } : watch('reroll', () => { t.rerolled = true; Run.reroll(t); store(); choice(); }), // своя замена, а когда кончились, одна за ролик
+      calm: () => go(false), wild: () => go(true),
+      ...Object.fromEntries(t.offer.map(id => [id, b => { sel = id; buzz(10); $('paper').querySelectorAll('.perk').forEach(x => x.classList.toggle('sel', x === b)); const go = $('paper').querySelector('.main'); go.disabled = false; go.scrollIntoView({ block: 'nearest' }); }]))
+    });
+    function go(hard) {
+      if (hard) t.hard = true; else delete t.hard;
+      store(); if (!doors) return;
+      $('paper').querySelectorAll('.door').forEach(x => x.classList.toggle('sel', (x.dataset.do === 'wild') === hard));
+      $('deal').textContent = Lang.t(hard ? 'Крепче и бьёт больнее. Награда: 30 монет, карточки не ниже редких и ещё одна замена' : 'Обычный бой, обычная награда');
+    }
+    go(doors && !!t.hard);
+    if (t.offer.some(id => Run.PERKS[id].rare === 2)) wait(260).then(() => Sound.play('rainbow'));
+  }
+  function buildCard(back) {
+    const t = save.trip, list = Object.entries(t.picks); paused = true;
+    dialog(`<h1>Твоя сборка</h1><ul class="build">${Run.sets(t).map(k => `<li data-icon="icon:cup"><span><b><span>Набор</span>: <span>${Run.SETS[k].name}</span></b>${Run.SETS[k].text}</span></li>`).join('')}${list.map(([id, n]) => `<li data-icon="${Run.PERKS[id].icon}"><span><b>${Run.PERKS[id].name}${n > 1 ? ' ×' + n : ''}</b>${Run.PERKS[id].text}</span></li>`).join('')}</ul><button class="main" data-do="go">Играть дальше</button>`, { go: close });
+  }
+  function tripEnd() {
+    const t = save.trip, coins = Run.coins(t), last = Run.foe(t, LEVELS).enemy.kind; let twice = false;
+    if (num === 'run') over = true;
+    earn(coins); delete save.trip; store();
+    const show = () => dialog(`<h1>Забег окончен</h1><div class="won" data-face="${last}"><span><b>${Art.NAMES[last]}</b>${t.dead ? 'Остановил тебя' : 'Был следующим'}</span></div>${line(t.record ? 'Новый рекорд, боссов' : 'Боссов побеждено', t.beaten)}${t.record ? '' : line('Рекорд, боссов', save.tripBest || 0)}${line('Очки', num3(t.score))}${coins ? money(coins * (twice ? 2 : 1)) : ''}
+      ${icons(t)}<button class="main" data-do="new">Ещё забег</button>${coins && !twice ? '<button data-do="double">Монеты ×2</button>' : ''}<button class="link" data-do="menu">Главное меню</button>`, {
+      menu, new: start, double: watch('coins', () => { twice = true; earn(coins); store(); Sound.play('ready'); show(); })
+    });
+    show();
+  }
+
+  // ---------- рекорды ----------
+  function records() {
+    const s = save.stat, bosses = new Set(LEVELS.filter(l => l.boss).map(l => l.enemy.kind)), min = Math.floor(s.sec / 60);
+    dialog(`<h1>Рекорды</h1>${line('Пройдено уровней', Math.min(save.level - 1, LEVELS.length) + ' из ' + LEVELS.length)}${line('Боссов побеждено', [...bosses].filter(k => save.book[k]).length + ' из ' + bosses.size)}
+      ${line('Боссов за забег', save.tripBest || 0)}${line('Побед', num3(s.wins))}${line('Поражений', num3(s.losses))}${line('Лучшие очки за бой', num3(Math.max(0, ...Object.values(save.best || {}))))}${line('Самый сильный удар', num3(s.hit))}
+      ${line('Самая длинная цепочка', s.chain)}${line('Собрано усилялок', num3(s.made))}${line('Заработано монет', num3(s.earned))}${line('Время в бою', min < 60 ? min + ' мин' : Math.floor(min / 60) + ' ч ' + min % 60 + ' мин')}
+      <button class="main" data-do="go">Закрыть</button>`, { go: close });
+  }
+
+  // ---------- прокачка и книга монстров ----------
+  const money = (n, name = 'Монеты') => `<div class="line"><span>${name}</span><b class="money" data-icon="icon:coin">${num3(n)}</b></div>`;
+  const cost = id => Upgrades.price(save.up[id] || 0), canBuy = () => Upgrades.ORDER.some(id => cost(id) <= save.coins);
+  const GOODS = [
+    ...['Помидор', 'Сыр', 'Брокколи', 'Рыбка'].map((name, i) => ['f' + i, 'tile:' + i, name, l => 10 + l * Upgrades.STEP.food, 'Урон ']),
+    ['f4', 'tile:4', 'Пончик', l => Math.round(100 + l * Upgrades.STEP.heal * 100) + '%', 'Лечит '],
+    ['hp', 'icon:heart', 'Здоровье', l => 100 + l * Upgrades.STEP.hp, ''],
+    ['pan', 'icon:pan', 'Сковорода', l => 250 + l * Upgrades.STEP.pan, 'Удар ']
+  ];
+  // back: окно, из которого пришли. Без него возвращаемся в меню.
+  const listTop = () => $('paper').querySelector('.list').scrollTop;
+  function shop(back = close, at = 0) {
+    dialog(`<h1>Прокачка</h1>${money(save.coins)}<ul class="shop list"><li data-icon="icon:chest"><span><b>Сундук с монетами</b><small>${left('chest') ? 'Сегодня ещё ' + left('chest') : 'Приходи завтра'}</small></span><button data-do="chest" data-icon="icon:coin" ${left('chest') ? '' : 'disabled'}>+${CHEST_COINS}</button></li>${GOODS.map(([id, key, name, value, unit]) => {
+      const l = save.up[id] || 0, top = l >= Upgrades.MAX;
+      return `<li data-icon="${key}"><span><b>${name}</b><small>${unit}${value(l)}${top ? '' : ' → ' + value(l + 1)}</small></span>${top ? '<small>Максимум</small>' : `<button data-do="${id}" data-icon="icon:coin" aria-label="Улучшить" ${cost(id) > save.coins ? 'disabled' : ''}>${num3(cost(id))}</button>`}</li>`;
+    }).join('')}</ul>${alive() ? '<p class="ver">Подействует со следующего боя</p>' : ''}<button class="main" data-do="go">Готово</button>`, {
+      go: () => { back(); if (menuOn) plate(); },
+      chest: watch('chest', () => { take('chest'); earn(CHEST_COINS); store(); Sound.play('ready'); shop(back, listTop()); }),
+      ...Object.fromEntries(GOODS.map(([id]) => [id, () => {
+        if (cost(id) > save.coins) return;
+        save.coins -= cost(id); save.up[id] = (save.up[id] || 0) + 1; store(); Sound.play('ready'); buzz(15); shop(back, listTop());
+      }]))
+    });
+    $('paper').querySelector('.list').scrollTop = at;
+  }
+  const faces = {}, faceOf = (kind, dark) => faces[kind + !!dark] || (faces[kind + !!dark] = face(kind, dark));
+  function book(back = close, at = 0) {
+    const bosses = new Set(LEVELS.filter(l => l.boss).map(l => l.enemy.kind)), order = [...new Set(LEVELS.map(l => l.enemy.kind))];
+    const part = (name, kinds) => `<h2>${name}: ${kinds.filter(k => save.book[k]).length} из ${kinds.length}</h2><div class="mons">${kinds.map(k => `<button data-do="${k}" ${save.book[k] ? `aria-label="${Art.NAMES[k]}"` : 'disabled aria-label="Ещё не побеждён"'}></button>`).join('')}</div>`;
+    dialog(`<h1>Книга монстров</h1><div class="list">${part('Боссы', order.filter(k => bosses.has(k)))}${part('Обычные', order.filter(k => !bosses.has(k)))}</div><button class="main" data-do="go">Закрыть</button>`, {
+      go: back, ...Object.fromEntries(order.map(k => [k, () => { const y = listTop(); monsterCard(k, () => book(back, y)); }]))
+    });
+    $('paper').querySelectorAll('.mons button').forEach(b => { b.append(faceOf(b.dataset.do, b.disabled)); if (!b.disabled) { const t = document.createElement('small'); t.textContent = Lang.t(Art.NAMES[b.dataset.do]); b.append(t); } });
+    $('paper').querySelector('.list').scrollTop = at;
+  }
+  function monsterCard(kind, back) {
+    const at = LEVELS.filter(l => l.enemy.kind === kind), l = at[0], n = save.book[kind] || 0, p = l.enemy.powers || [];
+    const shifty = p.some(x => ['trio', 'tease', 'tiers'].includes(x));
+    dialog(`<div class="no"><span>${l.boss ? 'Босс' : 'Обычный враг'}</span><span>Побед: ${n}</span></div><h1>${Art.NAMES[kind]}</h1><p>${BOOK[kind]}</p>
+      <div class="line"><span>Боится</span>${shifty ? '<b>Каждый раз разного</b>' : `<b data-icon="tile:${l.enemy.weak}"></b>`}</div>${l.boss ? line(at.length > 1 ? 'Уровни' : 'Уровень', at.map(x => x.n).join(' и ')) : ''}
+      ${p.length ? `<ul class="pw">${p.map(x => `<li><b>${POWERS[x][0]}</b>${POWERS[x][1]}</li>`).join('')}</ul>` : ''}<button class="main" data-do="go">Назад</button>`, { go: back }, FOE);
+    cardFoe(kind);
+  }
+  const leave = () => { menuOn = false; $('menu').classList.remove('on'); map.close(); };
+  function resume() { leave(); tune(); if (intro) bossCard(); }
+  function drawMenu(dt) {
+    const w = mv.clientWidth, h = mv.clientHeight, q = Math.min(2, devicePixelRatio || 1), title = $('menu').querySelector('h1'), top = title.offsetTop + title.offsetHeight + 12, table = $('plate').offsetTop - 34;
+    if (!w) return;
+    if (mv.width !== Math.round(w * q) || mv.height !== Math.round(h * q) || !menuRoom || menuRoom.at !== table) {
+      mv.width = Math.round(w * q); mv.height = Math.round(h * q); menuRoom = Art.kitchen(mv.width, mv.height, table * q, false); menuRoom.at = table;
+    }
+    foe.t += dt; const c = mctx, t = calm ? 0 : foe.t, size = Math.min(1.7, w / 300, (table - top) / 205);
+    c.setTransform(1, 0, 0, 1, 0, 0); c.drawImage(menuRoom, 0, 0);
+    [[1, -.31, .62], [2, .31, .62], [0, 0, 1]].forEach(([i, x, k]) => {
+      const s = size * k, b = 1 + .018 * Math.sin(t * 2.6 + i * 2), at = w * (.5 + x), y = table - (i ? 10 : -4);
+      c.setTransform(q, 0, 0, q, at * q, y * q); c.fillStyle = '#0004'; c.beginPath(); c.ellipse(0, -2, 80 * s, 8 * s, 0, 0, 7); c.fill();
+      c.scale(s / b, s * b); Art.monster(c, crew[i], { t, hit: 0, attack: 0, hp: 1, lookX: Math.sin(t * .7) * .6, lookY: .3, alpha: 1 });
+    });
+    // еда летит мимо названия
+    [[0, .11, .1, -.4], [1, .9, .165, .5], [4, .9, .285, .3], [2, .1, .25, -.2]].forEach(([k, x, y, r], i) => {
+      const s = Math.min(60, w * .14), key = 'tile:' + k; c.setTransform(q, 0, 0, q, w * x * q, (h * y + 5 * Math.sin(t * 1.6 + i * 1.7)) * q); c.rotate(r + .06 * Math.sin(t * 1.3 + i));
+      c.drawImage(Art.sprite(key, Math.round(s * q)), -s / 2, -s / 2, s, s);
+    });
+  }
+  function help() {
+    paused = false;
+    dialog(`<h1>Как играть</h1><ul>
+      <li data-icon="tile:0">Собери 3 одинаковые, и еда полетит в монстра. Цепочки бьют сильнее.</li>
+      <li data-icon="tile:4">Пончики не бьют, а лечат тебя.</li>
+      <li data-icon="sp:rocketH:0">4 в ряд: перец-ракета, бьёт линию.</li>
+      <li data-icon="sp:bomb:1">5 уголком или крестом: арбуз-бомба.</li>
+      <li data-icon="sp:rainbow:-1">5 в ряд: леденец-радуга, забирает один вид еды.</li>
+      <li><span class="two"><span data-icon="sp:rocketH:0"></span><span data-icon="sp:bomb:1"></span></span>Поменяй местами две усилялки, сработают вместе.</li>
+      <li><span class="two"><span data-icon="sp:rainbow:-1"></span><span data-icon="sp:rocketH:0"></span></span>Леденец с ракетой или бомбой превращает в них один вид еды.</li>
+      <li data-icon="icon:star">После победы остаток здоровья станет усилялками и добавит очков.</li>
+      <li data-icon="icon:heart">Не тяни с ходом: кончится полоска над полем, и здоровье начнёт таять.</li>
+      <li data-icon="icon:pan">Сковорода копит заряд, сильно бьёт и оглушает.</li>
+      <li data-icon="icon:coin">За победы дают монеты. Трать их на прокачку еды, здоровья и сковороды.</li>
+      <li data-icon="box:2">Ящики ломай тройками рядом или взрывом.</li></ul><button class="main" data-do="go">Понятно</button>`, { go: close });
+  }
+  // Карта уровней лежит в map.js. Бой под ней замирает так же, как под меню.
+  const map = KitchenMap({
+    save, levels: LEVELS, icon, face, dialog, close, calm, chest: CHEST,
+    start: n => startLevel(n, true),
+    back() { map.close(); if (menuOn) return plate(); if (alive()) { tune(); pauseMenu(); } else menu(); }
+  });
+  function levels() { close(); tip(''); Sound.music('menu'); map.open(0, typeof num === 'number' && alive() ? num : 0); }
+
+  function face(kind, dark, hurt = 0) { // морда босса для списка уровней, у закрытых только силуэт
+    const c = document.createElement('canvas'), p = c.getContext('2d'); c.width = c.height = 128;
+    p.translate(64, 124); p.scale(.57, .57); Art.monster(p, kind, { t: 1, hit: hurt, attack: 0, hp: 1, lookX: 0, lookY: .3, alpha: 1 });
+    if (dark) { p.setTransform(1, 0, 0, 1, 0, 0); p.globalCompositeOperation = 'source-in'; p.fillStyle = '#b48c67'; p.fillRect(0, 0, 128, 128); }
+    return c;
+  }
+  function offerDaily() {
+    save.daily.offered = today(); store();
+    const day = daily.streak() + 1, n = daily.prize(day);
+    dialog(`<div class="no"><span>Бой дня</span><span>День ${day}</span></div><h1>${Art.NAMES[daily.level().enemy.kind]}</h1>
+      <p>Победи и получи ${n} ${plural(n, 'усилялку', 'усилялки', 'усилялок')}. Прокачка в этом бою у всех одинаковая.</p>${week(day)}
+      <button class="main" data-do="daily">В бой</button><button class="link" data-do="go">Потом</button>`, { daily: () => startLevel('daily', true), go: () => { close(); if (intro && !menuOn) bossCard(); } }, FOE);
+    cardFoe(daily.level().enemy.kind);
+  }
+  const week = day => { const at = (day - 1) % 7; return `<div class="week">${[1, 2, 3, 4, 5, 6, 7].map((d, i) => `<span class="${i < at ? 'got' : i === at ? 'day' : ''}"><small>${day - at + i}</small>+${daily.prize(d)}</span>`).join('')}</div>`; };
+  function dailyWon(turns, stars) { // сразу записывает победу и возвращает окно, которое покажем после салюта
+    let text = '<p>Награду за сегодня ты уже получил. Новый бой завтра.</p>';
+    if (save.daily.last !== dailyDay) {
+      const streak = dailyDay - save.daily.last === 1 ? save.daily.streak + 1 : 1;
+      Object.assign(save.daily, { last: dailyDay, streak });
+      const coins = Upgrades.income(false, stars, g.score); earn(coins);
+      text = `${money(coins)}${line('Дней подряд', streak)}${reward('Награда', give(daily.prize(streak)))}${week(streak)}`;
+    }
+    store();
+    return () => dialog(`<h1>Бой дня пройден</h1>${line('Очки', num3(g.score))}${line('Ходов', turns)}${text}
+      <button class="main" data-do="next">На карту</button>`, { next: levels }, starRow(stars));
+  }
+  const metKey = () => (num === 'run' ? 'run' + save.trip.seed + '/' + save.trip.beaten : num);
+  function bossCard() {
+    dialog(`<div class="no"><span>Босс</span><span>${num === 'run' ? 'Забег' : 'Уровень ' + num}</span></div><h1>${Art.NAMES[g.level.enemy.kind]}</h1>
+      ${LEVELS.slice(0, num - 1).some(l => l.enemy.kind === g.level.enemy.kind) ? '<p>Он вернулся злее: способность срабатывает чаще.</p>' : ''}<div class="line"><span>Боится</span><b data-icon="tile:${g.weak}"></b></div>${line('Удар через', g.timer + ' ' + plural(g.timer, 'ход', 'хода', 'ходов'))}<ul class="pw">${g.powers.map(p => `<li><b>${POWERS[p][0]}</b>${POWERS[p][1]}</li>`).join('')}</ul><button class="main" data-do="go">В бой</button>`, {
+      go() { const enter = intro; if (!enter) return; intro = null; met.add(metKey()); close(); enter(); }
+    }, FOE);
+  }
+  function cardFoe(kind = g && g.level.enemy.kind) { // портрет над чеком
+    const c = $('card').querySelector('.foe'); if (!c || !kind) return;
+    const p = c.getContext('2d'); p.setTransform(1, 0, 0, 1, 0, 0); p.clearRect(0, 0, 440, 400); p.setTransform(1.45, 0, 0, 1.45, 220, 392);
+    c.dataset.kind = kind; Art.monster(p, kind, { t: 1, hit: 0, attack: 0, hp: 1, lookX: 0, lookY: .3, alpha: 1 });
+  }
+  const starRow = stars => `<div class="stars">${[1, 2, 3].map(n => `<span data-icon="icon:star" class="${n > stars ? 'off' : ''}"></span>`).join('')}</div>`;
+
+  const num3 = n => String(Math.round(n)).replace(/\B(?=(\d{3})+$)/g, '\u00a0');
+  // Остаток здоровья перетекает на поле усилялками, они срабатывают цепочкой и добивают очки.
+  async function salute() {
+    const me = run; fin = { shown: g.score, rush: 1.5, beat: 0 }; held = null; tip(save.saluted ? '' : 'Остаток здоровья взрывается усилялками. Коснись поля, чтобы ускорить', 4000); save.saluted = true;
+    g.calm(); sync(); hud();
+    const looks = new Map([...sprites].map(([id, s]) => [id, Art.keyOf(s.cell)])), at = g.pour(), m = mePos(), part = shownMe / (at.length || 1);
+    say('Победный салют!', VW / 2, fy + cell * 3.6, 34, '#ffe14d', 1.5);
+    for (const i of at) { const s = sprites.get(g.cells[i].id); s.key = looks.get(s.cell.id); }
+    await Promise.all(at.map((i, k) => wait(150 + k * 80).then(() => new Promise(done => {
+      if (me !== run) return;
+      const s = sprites.get(g.cells[i].id); shownMe = Math.max(0, shownMe - part); hud(); Sound.play('heal');
+      flying.push({ key: 'icon:heart', x0: m.x, y0: m.y, x1: px(s.x), y1: py(s.y), bend: rnd(-70, 70), t: 0, ms: .38, spin: 0, land() {
+        delete s.key; g.score += 100; fin.beat = 1; burst(px(s.x), py(s.y), '#ff4d6d', 9); Sound.play('make'); s.s = 1.5; tween(s, { s: 1 }, 260, 'back').then(done);
+      } });
+    }))));
+    if (me !== run) return;
+    await wait(200);
+    for (let round = 0, combo = 1; round < 2 && me === run; round++) { // новые усилялки из цепочек тоже срабатывают
+      const w = g.volley(combo); if (!w) break;
+      await showWave(w, combo++);
+      while (me === run) {
+        await showFall(g.collapse()); if (me !== run) return;
+        const c = g.cascade(combo); if (!c) break;
+        await showWave(c, combo++);
+      }
+    }
+    if (me !== run) return;
+    await landed(); await wait(450);
+    if (me === run) fin = null;
+  }
+  async function victory(turns) {
+    over = true; const me = run;
+    Sound.stopMusic(); Sound.play('win'); buzz([40, 40, 90]);
+    const f = foePos(); foe.hit = 9; jolt(14);
+    for (let k = 0; k < 6; k++) wait(k * 110).then(() => { burst(f.x + rnd(-60, 60), f.y + rnd(-60, 60), pick(Art.COLORS), 16, 1.7); });
+    await tween(foe, { rot: .35, dy: -40, sx: 1.2, sy: 1.2 }, 420);
+    await tween(foe, { rot: 5, dy: 260, sx: .2, sy: .2, alpha: 0 }, 520, 'in');
+    if (me !== run) return;
+    const k = g.heroHp / g.heroMax, stars = k > .55 ? 3 : k > .25 ? 2 : 1;
+    // Победу записываем до салюта: из него можно выйти в меню, ничего не потеряв.
+    const kind = g.level.enemy.kind, newCard = !save.book[kind]; save.book[kind] = (save.book[kind] || 0) + 1; save.stat.wins++; note('win'); if (g.level.boss) note('boss'); forget();
+    if (num === 'run') {
+      const t = save.trip; Run.win(t, g.heroHp, g.score); if (t.beaten > (save.tripBest || 0)) { save.tripBest = t.beaten; t.record = true; } store();
+      await wait(250); if (me === run) choice(); return;
+    }
+    if (num === 'daily') { const show = dailyWon(turns, stars); await salute(); if (me === run) show(); return; }
+    // Уровни, открытые для теста, монет не дают.
+    const extra = task && task.have >= task.need && num <= save.level ? TASK_COINS : 0; if (extra) { (save.tasks = save.tasks || {})[num] = 1; earn(extra); }
+    const coins = num > save.level ? 0 : Upgrades.income(g.level.boss, stars, g.score, num < save.level); earn(coins);
+    save.stars[num] = Math.max(save.stars[num] || 0, stars);
+    if (num <= save.level) save.level = Math.max(save.level, num + 1); // открытые для теста уровни прогресс не двигают
+    let gift = '';
+    if (stars === 3 || g.level.boss) gift = reward('Награда', give(g.level.boss ? 2 : 1));
+    const chests = Math.floor(starSum() / CHEST) - save.chests;
+    if (chests > 0) { save.chests += chests; gift += reward(`Подарок за ${save.chests * CHEST} звёзд`, give(3 * chests)); }
+    store();
+    await salute(); if (me !== run) return;
+    const old = (save.best = save.best || {})[num] || 0, record = g.score > old; if (record) { save.best[num] = g.score; store(); }
+    hud();
+    const last = num >= LEVELS.length;
+    let doubled = false;
+    const first = () => canBuy() && !Object.keys(save.up).length; // новичка один раз ведём в прокачку
+    const show = () => dialog(`<h1>Победа</h1><div class="won" data-face="${kind}"><span><b>${Art.NAMES[kind]}</b>${place(num)}</span></div>
+      ${line(record && old ? 'Очки, новый рекорд' : 'Очки', num3(g.score))}${old && !record ? line('Рекорд', num3(old)) : ''}${coins ? money(coins * (doubled ? 2 : 1)) : ''}${extra ? money(extra, 'За задание') : ''}${gift}${last ? '<p>Все монстры побеждены. Собери недостающие звёзды, пока готовятся новые уровни.</p>' : ''}
+      ${first() ? '<button class="main" data-do="shop">Стать сильнее<small>монет хватит на первое улучшение</small></button><button data-do="next">Дальше</button>' : `<button class="main" data-do="next">${last ? 'На карту' : 'Дальше'}</button>${extras(newCard, coins && !doubled)}`}<div class="row"><button class="link" data-do="again">Ещё раз</button><button class="link" data-do="menu">Меню</button></div>`, { menu, next: () => { const n = num; close(); Sound.music('menu'); map.open(n === save.level - 1 ? n : 0, Math.min(n + 1, LEVELS.length)); }, again: () => startLevel(num), shop: () => shop(show), double: watch('coins', () => { doubled = true; earn(coins); store(); Sound.play('ready'); show(); }), card: () => monsterCard(kind, show) }, starRow(stars));
+    show();
+  }
+  // Кнопки под главной, не больше двух: удвоить монеты, новая карточка в книге, прокачка, если на неё хватает.
+  const extras = (card, twice) => { const b = (twice ? ['<button data-do="double">Монеты ×2</button>'] : []).concat(canBuy() ? ['<button data-do="shop">Прокачка</button>'] : []).concat(card ? ['<button data-do="card">Новая карточка</button>'] : []).slice(0, 2); return b.length > 1 ? `<div class="row">${b.join('')}</div>` : b.join(''); };
+  function defeat(why) {
+    over = true; Sound.stopMusic(); Sound.play('lose');
+    // Утешительные монеты один раз за бой. В бою дня и на уровнях, открытых для теста, их нет.
+    if (num === 'run') { save.trip.dead = true; if (save.trip.revived) { save.stat.losses++; return tripEnd(); } }
+    // После возвращения доплачиваем за то, что успел снять ещё.
+    forget(); const total = num === 'daily' || num === 'run' || num > save.level ? 0 : Upgrades.consolation(1 - g.enemyHp / g.enemyMax), coins = Math.max(0, total - consoled), rest = Math.max(1, Math.round(g.enemyHp / g.enemyMax * 100)); consoled += coins;
+    if (coins) earn(coins);
+    save.stat.losses++; store();
+    const show = () => dialog(`<div class="no"><span>Поражение</span><span>${place(num)}</span></div><h1>${Art.NAMES[g.level.enemy.kind]}</h1><p>${rest <= 20 ? `Почти! Осталось всего ${rest}%` : 'Сегодня едой стали мы'}</p>${line('У него осталось здоровья', num3(g.enemyHp))}${coins ? money(coins) : ''}${why ? `<p>${why}</p>` : ''}
+      ${revived ? '<button class="main" data-do="again">Попробовать снова</button>' : '<button class="main" data-do="revive">Вернуться в бой<small>с половиной здоровья</small></button><button data-do="again">' + (num === 'run' ? 'Закончить забег' : 'Начать заново') + '</button>'}${typeof num === 'number' ? extras() : ''}<button class="link" data-do="menu">Главное меню</button>`, {
+      menu, again: () => (num === 'run' ? tripEnd() : startLevel(num)), shop: () => shop(show),
+      revive: watch('revive', async () => { const me = run; revived = true; over = false; g.revive(); if (num === 'run') { Object.assign(save.trip, { revived: true, dead: false }); } keep(); sync(); shownMe = g.heroHp; hud(); close(); Sound.play('heal'); Sound.music(g.level.boss ? 'boss' : 'game'); if (!g.allMoves().length) await shuffleShow(); if (me === run) { busy = false; idle = 0; rewind(); } })
+    }, FOE + '<span class="broken" data-icon="icon:broken"></span>');
+    show();
+  }
+  const plural = (n, a, b, c) => (n % 10 === 1 && n % 100 !== 11 ? a : n % 10 > 1 && n % 10 < 5 && (n % 100 < 10 || n % 100 > 20) ? b : c);
+
+  const TIPS = {
+    1: 'Собери 3 одинаковые, и еда полетит в монстра', 2: 'Слабость монстра вверху слева: такая еда бьёт вдвое', 3: 'Пончики лечат тебя, а не бьют',
+    4: 'Собери 4 в ряд, получишь ракету', 6: 'Поменяй местами две усилялки', 7: 'Леденец с ракетой превращает еду в ракеты'
+  };
+  // Способности боссов: название и как с ними бороться.
+  const POWERS = {
+    rage: ['Злость', 'Теряет здоровье и злится: бьёт всё чаще. Прибереги к концу боя усилялки.'],
+    nofeed: ['Голодный паёк', 'После его удара пончики 2 хода не лечат. Лечись заранее.'],
+    freeze: ['Заморозка', 'Фишки во льду не двигаются. Собери их с соседями или взорви.'],
+    fuse: ['Поджог', 'Горящая фишка взорвётся через 4 хода. Собери её раньше.'],
+    dizzy: ['Карусель', 'После удара он перемешивает поле. Хороший ход делай сразу.'],
+    steal: ['Кража', 'Он крадёт половину заряда сковороды. Зарядил, сразу бей.'],
+    poison: ['Яд', 'Отнимает по 4 здоровья три хода. Любой собранный пончик снимает яд.'],
+    regen: ['Добавка', 'После удара он возвращает себе часть здоровья. Бей быстрее.'],
+    shift: ['Смена слабости', 'После удара слабость другая. Смотри на табличку слева.'],
+    shield: ['Щит', 'Еда бьёт вдвое слабее. Разбей щит усилялкой или сковородой.'],
+    gobble: ['Обжорство', 'После удара он съедает усилялку с поля. Не копи их.'],
+    mustard: ['Горчица', 'Заляпанная еда не наносит урон. Бей чистой, грязную убирай взрывами.'],
+    popcorn: ['Пустой попкорн', 'Превращает еду в попкорн. Он складывается в тройки, но не бьёт.'],
+    cheese: ['Плавленый сыр', 'Склеенные фишки не двигаются. Собери одну, и вторая освободится.'],
+    heat: ['Разгон', 'Каждый следующий удар сильнее. Сковорода его остужает.'],
+    barrel: ['Бочка', 'Пока бочка цела, урон вдвое меньше. Разбей её тройками рядом.'],
+    slice: ['Удар меча', 'Разрубает целый ряд вместе с усилялками. Не копи их.'],
+    fog: ['Слёзы и туман', 'После удара туман на 2 хода закрывает часть поля.'],
+    tangle: ['Лапша', 'Опутанные фишки не двигаются. Собери тройку рядом.'],
+    trio: ['Трое на одного', 'Братьев трое, у каждого своя слабость. Следи за табличкой слева.'],
+    web: ['Паутина', 'Растёт из углов каждый ход и держит фишки. Рви её тройками рядом.'],
+    spin: ['Миксер', 'После удара поле прокручивается по кругу на одну клетку.'],
+    drain: ['Укус вампира', 'Лечится от каждого удара. Отложи удар сковородой.'],
+    grip: ['Захват', 'После удара усилялки 2 хода не двигаются. Используй их заранее.'],
+    swallow: ['Ледяное брюхо', 'Глотает еду с поля. Нанеси побольше урона, и он её отдаст.'],
+    reborn: ['Второе дыхание', 'Один раз оживает с третью здоровья. Оставь силы на второй раунд.'],
+    tease: ['Красная тряпка', 'После удара 2 хода больно бьёт только еда с таблички слева. Остальная почти не чувствуется.'],
+    prank: ['Фокус', 'Он меняет местами соседние фишки. Хороший ход делай сразу.'],
+    thick: ['Пресс', 'Первые удары после его атаки почти не чувствует. Начинай с мелких троек, усилялки береги.'],
+    rule: ['Три желания', 'После удара меняет правило боя: сильнее бьют то взрывы, то цепочки, то пончики.'],
+    dodge: ['Уворот', 'От каждого третьего твоего удара он уходит. Счёт виден наверху, на промах трать слабый ход.'],
+    minions: ['Мелкие пельмени', 'Зовёт пельменей на поле. Каждый кусает на 2 за ход. Дави их тройками рядом.'],
+    melon: ['Арбуз с фитилём', 'Взорвётся через 5 ходов и отнимет 25 здоровья. Разбей его двумя тройками рядом.'],
+    ink: ['Чернила', 'Заливает фишки на 2 хода. Они двигаются, но что под кляксой, не видно.'],
+    suck: ['Торнадо', 'Ряды съезжают к середине, средние фишки пропадают. Не держи усилялки в центре.'],
+    crowd: ['Банда', 'Чем меньше у них здоровья, тем чаще они бьют, зато слабее.'],
+    curse: ['Проклятие', 'Помеченная еда колет тебя, когда её собираешь. Подожди 3 хода или бей другой.'],
+    thirst: ['Жажда', 'На ход всего 7 секунд. Она лечится, когда бьёт тебя и когда ты думаешь слишком долго.'],
+    spikes: ['Шипы', 'Если за раз снять 250 и больше, шипы уколют тебя на 6. Следи за своим здоровьем.'],
+    lid: ['Крышка', 'Накрывает ряд на 2 хода, фишки в нём не двигаются. Взрыв сбивает крышку.'],
+    tiers: ['Три яруса', 'Удар не пробивает больше одного яруса. Перед новым ярусом не трать лишнего.']
+  };
+  let dailyDay = 0;
+  const tune = () => Sound.music(g.level.boss ? 'boss' : 'game', num === 'daily' ? dailyDay : num === 'run' ? save.trip.beaten + 1 : g.level.boss ? num / 5 : num - Math.floor(num / 5), typeof num === 'number' && num > 200 ? '' : g.level.enemy.kind); // уровни боссов не считаем, иначе часть треков никогда не выпадет
+  // В бою дня прокачка у всех одинаковая. На уровнях, открытых для теста, даём ту, с которой туда обычно приходят.
+  function gear(n) {
+    if (n === 'run') return Run.gear(save.trip);
+    if (n === 'daily') return Upgrades.par(daily.level().n);
+    if (n <= save.level) return { ...save.up };
+    const p = Upgrades.par(n); return Object.fromEntries(Upgrades.ORDER.map(id => [id, Math.max(p[id] || 0, save.up[id] || 0)]));
+  }
+  let consoled = 0;
+  const signs = () => { $('foe-name').textContent = Lang.t(Art.NAMES[g.level.enemy.kind]); $('lvl').textContent = Lang.t(place(num)); };
+  function startLevel(n, back = false) { // back: продолжить записанный бой, если он есть
+    leave(); run++; num = n; close(); tip(''); held = intro = null;
+    const isDaily = n === 'daily'; if (isDaily) dailyDay = today();
+    tweens.clear(); parts = []; beams = []; texts = []; flying = []; inFlight = 0; sprites.clear();
+    const level = isDaily ? daily.level() : n === 'run' ? Run.foe(save.trip, LEVELS) : LEVELS[n - 1], was = n === 'run' ? save.trip.fight : back && fights()[slot(n)];
+    const f = was && was.kind === level.enemy.kind && was.n === n && (!isDaily || was.day === dailyDay) ? JSON.parse(JSON.stringify(was)) : null;
+    g = new Game(level, isDaily && !f ? dailyDay : (Math.random() * 2 ** 31) | 0, f ? f.up : gear(n)); consoled = 0; used = f ? f.used : 0; task = f ? f.task : save.tasks && save.tasks[n] ? null : taskOf(n);
+    if (f) Object.assign(g, f.state); else { forget(); if (n === 'run') g.heroHp = save.trip.hp; }
+    document.querySelectorAll('.teach').forEach(e => e.classList.remove('teach'));
+    clock.max = turnTime(n); rewind();
+    shownFoe = g.enemyHp; shownMe = g.heroHp; over = false; fin = null; revived = n === 'run' ? !!save.trip.revived : !!(f && f.revived); mode = null; picked = -1; hint = null; idle = n === 1 ? 4 : 0;
+    Object.assign(foe, { hit: 0, attack: 0, dy: -260, sx: 1, sy: 1, alpha: 1, rot: 0, ...CALM_FOE }); down = queued = null; halt = glow = 0;
+    signs();
+    whites = {}; Art.warmPoses(g.level.enemy.kind);
+    layout(); sync(); hud();
+    for (const s of sprites.values()) { s.y -= H; s.top = 0; }
+    tune();
+    const me = run, boss = g.level.boss, again = met.has(metKey()); busy = true;
+    const enter = () => {
+      for (const s of sprites.values()) { const y = s.y + H; tween(s, { y }, 420, 'fall', s.x * 25 + (H - y) * 18); }
+      tween(foe, { dy: 0 }, 420, 'in', 150).then(() => { jolt(9); foe.sy = .7; foe.sx = 1.25; Sound.play('growl'); });
+      wait(850).then(() => {
+        if (me !== run) return;
+        busy = false; sync();
+        if (clock.max && !save.clockSeen) { save.clockSeen = true; store(); return tip('Теперь на ход есть время: полоска над полем. Не успеешь, здоровье начнёт таять', 7000); }
+        if (n === 3 && save.boost.fork && teach('fork', 'Нажми вилку, потом клетку: она выбьет ряд и столбец')) return;
+        if (n === 4 && save.boost.pepper && teach('pepper', 'Нажми перчик, потом еду: она станет бомбой')) return;
+        if (task && !f) return tip(`Задание уровня. ${EVENTS[task.id][1](task.need)}. Награда: ${TASK_COINS} монет`, 6000);
+        tip(boss ? (again && g.powers.length ? POWERS[pick(g.powers)].join('. ') : '') : TIPS[n] || '', 5500); // про босса всё сказала карточка
+      });
+    };
+    if (boss && !again) { intro = enter; bossCard(); } else enter();
+  }
+
+  // ---------- отрисовка ----------
+  function rr(x, y, w, h, r) { ctx.beginPath();
+    if (ctx.roundRect) return ctx.roundRect(x, y, w, h, r);
+    r = Math.min(r, w / 2, h / 2); // старые Android
+    ctx.moveTo(x + r, y); ctx.arcTo(x + w, y, x + w, y + h, r); ctx.arcTo(x + w, y + h, x, y + h, r); ctx.arcTo(x, y + h, x, y, r); ctx.arcTo(x, y, x + w, y, r); ctx.closePath();
+  }
+  function text(t, x, y, size, color, align = 'center') {
+    ctx.font = '400 ' + size + DELA; ctx.textAlign = align; ctx.textBaseline = 'middle'; ctx.lineJoin = 'round';
+    ctx.lineWidth = size * .22; ctx.strokeStyle = '#3a1410'; ctx.strokeText(t, x, y); ctx.fillStyle = color; ctx.fillText(t, x, y);
+  }
+  function blit(key, x, y, size, rot = 0, squash = 0) {
+    const im = Art.sprite(key, cell * dpr);
+    if (squash) { const w = size * (1 + .12 * squash), h = size * (1 - .15 * squash); return ctx.drawImage(im, x - w / 2, y + size / 2 - h, w, h); }
+    if (rot) { ctx.save(); ctx.translate(x, y); ctx.rotate(rot); ctx.drawImage(im, -size / 2, -size / 2, size, size); ctx.restore(); }
+    else ctx.drawImage(im, x - size / 2, y - size / 2, size, size);
+  }
+  // Лёд и пламя поверх фишки: рисуем один раз под текущий размер клетки.
+  const decals = {};
+  function decal(name) {
+    const n = Math.round(cell * dpr), id = name + n;
+    if (decals[id]) return decals[id];
+    const cv = document.createElement('canvas'); cv.width = cv.height = n;
+    const c = cv.getContext('2d'); c.scale(n / 100, n / 100); c.lineJoin = c.lineCap = 'round';
+    if (name === 'ice') {
+      const p = new Path2D('M16 5H84L95 16V84L84 95H16L5 84V16Z');
+      c.fillStyle = '#8fd4ff52'; c.fill(p); c.fillStyle = '#ffffff5c'; c.fill(new Path2D('M16 5H50L5 50V16ZM62 5H76L5 76V62Z'));
+      c.lineWidth = 7; c.strokeStyle = '#3f8fc4'; c.stroke(p); c.lineWidth = 3; c.strokeStyle = '#e8f8ff'; c.stroke(p);
+      c.lineWidth = 4; c.stroke(new Path2D('M95 58L76 66L70 84M76 66L64 60M5 88L22 78'));
+    } else if (name === 'glue') { // потёки сыра сверху, фишку под ними видно
+      const p = new Path2D('M4 8Q4 3 10 3H90Q96 3 96 8V34Q96 44 88 44Q80 44 80 34V30Q80 24 74 24Q68 24 68 32V54Q68 64 59 64Q50 64 50 54V34Q50 26 43 26Q36 26 36 34V38Q36 47 28 47Q20 47 20 38V34Q20 28 14 30Q4 34 4 24Z');
+      c.fillStyle = '#ffd24a'; c.fill(p); c.lineWidth = 5; c.strokeStyle = '#a8620c'; c.stroke(p);
+      c.lineWidth = 4; c.strokeStyle = '#fff2b0'; c.stroke(new Path2D('M14 12H52M62 12H70'));
+    } else if (name === 'tangle') {
+      const p = new Path2D('M2 24C26 6 46 40 98 18M2 74C30 96 56 58 98 82M20 2C6 34 30 62 16 98M84 2C98 36 70 66 86 98');
+      for (const [w, col] of [[12, '#8a5a18'], [7, '#f4d58a'], [2.5, '#fff3cf']]) { c.lineWidth = w; c.strokeStyle = col; c.stroke(p); }
+    } else if (name === 'mustard') {
+      const p = new Path2D('M12 66C26 26 34 84 46 50S62 26 66 54S82 66 90 34');
+      for (const [w, col] of [[21, '#7a4c00'], [14, '#ffc400'], [4, '#fff08a']]) { c.lineWidth = w; c.strokeStyle = col; c.stroke(p); }
+    } else if (name === 'ink') { // клякса закрывает фишку целиком
+      const p = new Path2D('M50 6C62 4 68 14 78 14C92 16 90 32 94 44C98 58 92 64 90 76C86 92 72 88 60 94C46 98 38 90 26 90C10 88 12 74 7 62C2 48 10 42 10 28C12 12 28 16 36 10Q42 6 50 6Z');
+      c.fillStyle = '#241536'; c.fill(p); c.lineWidth = 4; c.strokeStyle = '#120a1c'; c.stroke(p);
+      c.strokeStyle = '#8a6bb5'; c.lineWidth = 6; c.stroke(new Path2D('M24 38Q26 26 38 24')); c.fillStyle = '#8a6bb5'; c.beginPath(); c.arc(24, 50, 3.5, 0, 7); c.fill();
+    } else if (name === 'curse') { // череп в углу
+      c.fillStyle = '#7a35c9'; c.strokeStyle = '#2b0f4d'; c.lineWidth = 6; c.beginPath(); c.arc(26, 26, 21, 0, 7); c.fill(); c.stroke();
+      c.fillStyle = '#f4e9ff'; c.fill(new Path2D('M26 11C40 11 42 27 35 31V38H17V31C10 27 12 11 26 11Z')); c.fillStyle = '#2b0f4d'; for (const x of [20, 32]) { c.beginPath(); c.arc(x, 24, 4, 0, 7); c.fill(); } c.fillRect(24.500, 31, 3, 7);
+    } else if (name === 'web') {
+      const p = new Path2D('M2 2L98 98M98 2L2 98M50 27Q58 38 73 50Q58 62 50 73Q42 62 27 50Q42 38 50 27ZM50 14Q62 12 88 12Q86 38 86 50Q86 62 88 88Q62 86 50 86Q38 86 12 88Q14 62 14 50Q14 38 12 12Q38 12 50 14Z');
+      for (const [w, col] of [[6.5, '#a8326b'], [3, '#ffe9f3']]) { c.lineWidth = w; c.strokeStyle = col; c.stroke(p); }
+    } else for (const [col, k] of [['#8a1f0c', 1], ['#ff5a1f', .86], ['#ffb52e', .62], ['#fff0a8', .34]]) {
+      c.save(); c.translate(50, 96); c.scale(k, k); c.fillStyle = col;
+      c.fill(new Path2D('M0 0C-34 0-46-22-40-46C-36-60-30-64-30-78C-18-72-14-62-14-54C-8-66-10-80 2-94C6-74 20-68 22-52C28-58 28-64 28-70C42-54 46-40 42-26C38-8 22 0 0 0Z')); c.restore();
+    }
+    return (decals[id] = cv);
+  }
+  const MARKS = ['ice', 'tangle', 'mustard', 'glue', 'ink'];
+  function trouble(s, x, y, size) { // всё, что лежит поверх фишки
+    if (held && held.hide.has(s.cell.id)) return;
+    for (const k of ['tangle', 'mustard', 'glue', 'ink']) if (s.cell[k]) ctx.drawImage(decal(k), x - size / 2, y - size / 2, size, size);
+    if (s.cell.ice) ctx.drawImage(decal('ice'), x - size / 2, y - size / 2, size, size);
+    const n = s.cell.fuse; if (!n) return;
+    const w = size * .62, h = w * (calm ? 1 : 1 + .09 * Math.sin(foe.t * 9 + s.x * 2)), r = size * .25 * (n === 1 && !calm ? 1.12 + .16 * Math.sin(foe.t * 9) : 1);
+    ctx.drawImage(decal('fire'), x - size * .52, y + size * .5 - h, w, h);
+    const bx = x + size * .27, by = y - size * .25;
+    ctx.fillStyle = '#4a1712'; ctx.beginPath(); ctx.arc(bx, by, r + 2, 0, 7); ctx.fill();
+    ctx.fillStyle = n === 1 ? '#e5372b' : '#fff3d6'; ctx.beginPath(); ctx.arc(bx, by, r, 0, 7); ctx.fill();
+    ctx.fillStyle = n === 1 ? '#fff' : '#4a1712'; ctx.font = '400 ' + r * 1.4 + DELA; ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; ctx.fillText(n, bx, by + r * .08);
+  }
+  const shells = {};
+  function shell(angry) { // эмалевая табличка на двух крючках, рисуется один раз
+    const id = angry + '@' + dpr; if (shells[id]) return shells[id];
+    const im = document.createElement('canvas'); im.width = 88 * dpr; im.height = 68 * dpr;
+    const c = im.getContext('2d'); c.scale(dpr, dpr); c.lineCap = 'round';
+    for (const x of [20, 68]) for (const [col, w] of [['#3a1410', 6], ['#a9b8bf', 2.5]]) { c.strokeStyle = col; c.lineWidth = w; c.beginPath(); c.moveTo(x, 2); c.lineTo(x, 15); c.stroke(); }
+    const face = r => { c.beginPath(); c.moveTo(12, 12); c.arcTo(86, 12, 86, 66, r); c.arcTo(86, 66, 2, 66, r); c.arcTo(2, 66, 2, 12, r); c.arcTo(2, 12, 86, 12, r); c.closePath(); };
+    const [base, shade, light] = angry ? ['#d8321f', '#a11c14', '#ff7a5c'] : ['#f7f3ea', '#cfc4b2', '#ffffff'];
+    face(10); c.fillStyle = shade; c.fill(); c.save(); c.clip(); c.translate(-5, -5); face(10); c.fillStyle = base; c.fill(); c.restore();
+    c.fillStyle = light; c.fillRect(11, 16, 50, 3); face(10); c.lineWidth = 3; c.strokeStyle = '#3a1410'; c.stroke();
+    return (shells[id] = im);
+  }
+  function plaque(x, label, body, angry) {
+    if (fin) return; // монстра уже нет, место занял счёт
+    const y = tableY - 90;
+    ctx.drawImage(shell(!!angry), x, y, 88, 68);
+    ctx.fillStyle = angry ? '#fff' : '#3a1410'; ctx.font = '500 13px Rubik, sans-serif'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; ctx.fillText(label, x + 43, y + 27);
+    body(x + 43, y + 48);
+  }
+  function drawBoard() { // разделочная доска: дерево только в раме, клетки светлые, чтобы еда читалась
+    const im = document.createElement('canvas'), S = cell * W, w = S + 24, h = S + 28; im.width = w * dpr; im.height = h * dpr;
+    const c = im.getContext('2d'); c.scale(dpr, dpr);
+    const box = (x, y, bw, bh, r) => { c.beginPath(); c.moveTo(x + r, y); c.arcTo(x + bw, y, x + bw, y + bh, r); c.arcTo(x + bw, y + bh, x, y + bh, r); c.arcTo(x, y + bh, x, y, r); c.arcTo(x, y, x + bw, y, r); c.closePath(); };
+    box(3, 3, w - 6, h - 6, 14); c.fillStyle = '#8a481d'; c.fill();
+    c.save(); c.clip(); c.fillStyle = '#c97a3c'; box(3, 3, w - 6, h - 13, 14); c.fill(); c.fillStyle = '#e6a261'; c.fillRect(3, 4, w, 3); c.restore();
+    c.strokeStyle = '#a45c28'; c.lineWidth = 1.5;
+    for (const [x, y, l] of [[S * .1, h - 13, S * .3], [S * .52, h - 14, S * .16], [S * .74, h - 12.5, S * .2]]) { c.beginPath(); c.moveTo(x + 12, y); c.lineTo(x + 12 + l, y); c.stroke(); }
+    box(3, 3, w - 6, h - 6, 14); c.strokeStyle = '#3a1410'; c.lineWidth = 3; c.stroke();
+    box(9, 9, S + 6, S + 6, 9); c.fillStyle = '#fdf0d0'; c.fill(); c.save(); c.clip();
+    c.fillStyle = '#efd9ac'; for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) if ((x + y) % 2) c.fillRect(12 + x * cell, 12 + y * cell, cell, cell);
+    c.fillStyle = '#c9a874'; c.fillRect(9, 9, S + 6, 4); c.restore();
+    box(9, 9, S + 6, S + 6, 9); c.lineWidth = 2.5; c.stroke();
+    return im;
+  }
+  const zoneNow = () => (num === 'daily' ? dailyDay : num === 'run' ? save.trip ? save.trip.beaten : 0 : Math.floor((num - 1) / 25)) % 10; // фон боя той же зоны, что на карте
+  function draw(dt) {
+    if (!room) room = Art.kitchen(cv.width, cv.height, tableY * dpr, g.level.boss, zoneNow());
+    ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.drawImage(room, 0, 0);
+    const sx = shake ? rnd(-shake, shake) * .5 : 0, sy = shake ? rnd(-shake, shake) * .5 : 0;
+    ctx.setTransform(dpr, 0, 0, dpr, sx * dpr, sy * dpr);
+
+    // монстр
+    if (!portrait) {
+    ctx.fillStyle = '#0004'; ctx.beginPath(); ctx.ellipse(VW / 2, tableY - 4, 88 * foeScale * (foe.alpha), 9 * foeScale, 0, 0, 7); ctx.fill();
+    ctx.save(); ctx.globalAlpha = foe.alpha; ctx.translate(VW / 2 + foe.ox, tableY - 3 + foe.dy); ctx.rotate(foe.tilt);
+    const breathe = 1 + .018 * Math.sin(foe.t * 2.6);
+    ctx.scale(foeScale * foe.sx / breathe, foeScale * foe.sy * breathe);
+    if (foe.rot) { ctx.translate(0, -90); ctx.rotate(foe.rot); ctx.translate(0, 90); }
+    Art.monster(ctx, g.level.enemy.kind, { ...foe, hit: Math.min(1, foe.hit), hp: shownFoe / g.enemyMax });
+    if (foe.white > 0) { ctx.globalAlpha = .55 * foe.alpha; ctx.drawImage(whiteFoe(g.level.enemy.kind, Art.poseOf(foe)), -134, -244, 268, 268); }
+    ctx.restore();
+    if (foe.dizzy > 0 && !over) for (let k = 0; k < 3; k++) { // звёздочки кружат над оглушённым
+      const a = foe.t * (calm ? 0 : 5) + k * 2.1; ctx.globalAlpha = Math.min(1, foe.dizzy * 4); blit('icon:star', VW / 2 + foe.ox + Math.cos(a) * 52 * foeScale, tableY - 196 * foeScale + Math.sin(a) * 12, (22 + 5 * Math.sin(a)) * Math.max(.7, foeScale)); ctx.globalAlpha = 1;
+    }
+    }
+    const v = held || g;
+    if (v.shield && !over) {
+      const f = foePos(), r = 104 * foeScale * (calm ? 1 : 1 + .02 * Math.sin(foe.t * 4));
+      ctx.beginPath(); ctx.arc(f.x, f.y, r, 0, 7); ctx.fillStyle = '#8fd8ff33'; ctx.fill(); ctx.lineWidth = 4; ctx.strokeStyle = '#c9efff'; ctx.stroke();
+      ctx.beginPath(); ctx.arc(f.x, f.y, r - 9, 3.6, 4.4); ctx.lineWidth = 5; ctx.strokeStyle = '#ffffffb0'; ctx.stroke();
+    }
+
+    plaque(6, Lang.t('Слабость'), (x, y) => { blit('tile:' + v.weak, x - 14, y, 28); ctx.fillStyle = '#b81f1f'; ctx.font = '400 17' + DELA; ctx.fillText('×' + (2 + (g.mods.weak || 0)), x + 18, y); });
+    plaque(VW - 94, Lang.t(v.heat ? 'Удар +' + v.heat : 'Удар через'), (x, y) => { const hot = v.timer <= 1; ctx.fillStyle = v.raging ? '#ffe14d' : hot ? '#c81e1e' : '#3a1410'; ctx.font = '400 ' + (hot && !calm ? 23 + 2 * Math.sin(foe.t * 9) : 23) + DELA; ctx.fillText(Math.max(0, v.timer), x, y + 1); }, v.raging);
+
+    // поле
+    const size = cell * W;
+    if (!board) board = drawBoard();
+    ctx.drawImage(board, fx - 12, fy - 12, size + 24, size + 28);
+    if (clock.max && !over) { // полоска времени на верхней раме доски
+      const k = clock.left / clock.max, hot = clock.left < 3, beat = calm ? 1 : .6 + .4 * Math.abs(Math.sin(foe.t * 6));
+      rr(fx - 2, fy - 10, size + 4, 8, 4); ctx.fillStyle = '#3a1410'; ctx.fill();
+      if (k > 0) { rr(fx, fy - 8, Math.max(4, size * k), 4, 2); ctx.fillStyle = hot ? '#ff4a32' : '#ffd25a'; ctx.fill(); }
+      else if (!busy) { ctx.globalAlpha = beat; ctx.strokeStyle = '#e5372b'; ctx.lineWidth = 6; rr(fx - 1, fy - 1, size + 2, size + 2, 8); ctx.stroke(); ctx.globalAlpha = 1; }
+    }
+    if (glow > .02) { ctx.globalAlpha = Math.min(1, glow); ctx.strokeStyle = '#ffe14d'; ctx.lineWidth = 7; rr(fx - 4, fy - 4, size + 8, size + 8, 9); ctx.stroke(); ctx.globalAlpha = 1; }
+    const lean = !busy && down && down.lean;
+    if (picked >= 0 && !lean) { ctx.strokeStyle = '#f5a81c'; ctx.lineWidth = 4; rr(px(picked % W) - cell / 2 + 2, py((picked / W) | 0) - cell / 2 + 2, cell - 4, cell - 4, 8); ctx.stroke(); }
+
+    for (const s of sprites.values()) {
+      const a = Math.max(0, Math.min(1, s.y - s.top + 1)); // фишка проявляется, выходя из-за края отрезка
+      if (!a) continue;
+      let dx = s.bx || 0, dy = s.by || 0, k = s.s;
+      if (s.cell.id === grab.id) k *= 1 + .12 * grab.k;
+      if (lean) { const at = s.y * W + s.x; if (at === lean.a) { dx = lean.dx; dy = lean.dy; } else if (at === lean.b && s.cell.t !== 'box') { dx = -.4 * lean.dx; dy = -.4 * lean.dy; } }
+      if (hint && hint.ids.includes(s.cell.id)) { const p = foe.t % 1.5, w = p < .7 ? Math.abs(Math.sin(p / .7 * 2 * Math.PI)) * .18 : 0; // два прыжка и отдых
+        dx = hint.d[0] * w * (s.cell.id === hint.ids[0] ? 1 : -1); dy = hint.d[1] * w * (s.cell.id === hint.ids[0] ? 1 : -1); }
+      if (s.cell.sp && !calm) k *= 1 + .045 * Math.sin(foe.t * 6 + s.x);
+      ctx.globalAlpha = a * s.a; blit(s.key || Art.keyOf(s.cell), px(s.x + dx), py(s.y + dy), cell * .93 * k, s.r, s.q);
+      if (s.cell.fuse || MARKS.some(m => s.cell[m])) trouble(s, px(s.x + dx), py(s.y + dy), cell * .96 * k);
+      if (v.curse && !over && s.cell.t === 'tile' && s.cell.c === v.curse.c && s.cell.sp !== RAINBOW && !s.cell.ink) ctx.drawImage(decal('curse'), px(s.x + dx) - cell / 2, py(s.y + dy) - cell / 2, cell, cell);
+      if (v.grip && s.cell.sp) blit('icon:lock', px(s.x + .26), py(s.y + .24), cell * .5);
+    }
+    ctx.globalAlpha = 1;
+    for (const i of v.web) ctx.drawImage(decal('web'), px(i % W) - cell / 2, py((i / W) | 0) - cell / 2, cell, cell);
+    if (v.lid && !over) { // медная крышка на весь ряд, фишки под ней угадываются
+      const y = fy + v.lid.y * cell;
+      rr(fx + 2, y + 3, size - 4, cell - 6, 12); ctx.fillStyle = '#b8682fc4'; ctx.fill(); ctx.lineWidth = 4; ctx.strokeStyle = '#3a1410'; ctx.stroke();
+      rr(fx + 10, y + 8, size - 20, 5, 2); ctx.fillStyle = '#ffc99a'; ctx.fill();
+      rr(VW / 2 - cell * .7, y + cell * .32, cell * 1.4, cell * .36, 9); ctx.fillStyle = '#7d3f18'; ctx.fill(); ctx.stroke();
+    }
+    if (v.fog && !over) { // клубы не выходят за раму
+      const F = v.fog; ctx.save(); ctx.beginPath(); ctx.rect(fx, fy, size, size); ctx.clip();
+      for (const [col, grow] of [['#8d78a6', .08], ['#d9cfe4', 0], ['#f1ebf6', -.3]]) {
+        ctx.fillStyle = col; ctx.beginPath(); if (grow >= 0) ctx.rect(px(F.x), py(F.y), cell * (F.w - 1), cell * (F.h - 1));
+        for (let y = 0; y < F.h; y++) for (let x = 0; x < F.w; x++) {
+          if (grow < 0 && (x * 3 + y * 5) % 4) continue; // блики только на части клубов
+          const n = x * 2.3 + y * 1.7, r = cell * (.7 + grow + .13 * Math.sin(n * 3.1) + .05 * Math.sin(n + (calm ? 0 : foe.t * 1.3))), up = grow < 0 ? .16 : 0;
+          const cx = px(F.x + x) + cell * (.14 * Math.sin(n * 5) - up), cy = py(F.y + y) + cell * (.12 * Math.cos(n * 4) - up);
+          ctx.moveTo(cx + r, cy); ctx.arc(cx, cy, r, 0, 7);
+        }
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+
+    // лучи и взрывы
+    beams = beams.filter(b => (b.t += dt) < b.life);
+    for (const b of beams) {
+      const k = b.t / b.life, x = px(b.x), y = py(b.y);
+      ctx.save();
+      if (b.kind === 'h' || b.kind === 'v') {
+        const L = cell * (.5 + b.t / .02); ctx.translate(x, y); if (b.kind === 'v') ctx.rotate(Math.PI / 2);
+        const at = b.kind === 'h' ? x - fx : y - fy, l = Math.min(L, at), r = Math.min(L, size - at);
+        ctx.globalAlpha = 1 - k * k; ctx.fillStyle = '#ff8c2e'; ctx.fillRect(-l, -cell * .3 * (1 - k), l + r, cell * .6 * (1 - k));
+        ctx.fillStyle = '#fff6cf'; ctx.fillRect(-l, -cell * .14 * (1 - k), l + r, cell * .28 * (1 - k));
+        for (const [s, e] of [[-1, l], [1, r]]) { ctx.beginPath(); ctx.moveTo(s * (e + cell * .35), 0); ctx.lineTo(s * (e - cell * .25), -cell * .3); ctx.lineTo(s * (e - cell * .25), cell * .3); ctx.fill(); }
+      } else if (b.kind === 'ring') {
+        ctx.globalAlpha = 1 - k; ctx.strokeStyle = '#ffb52e'; ctx.lineWidth = cell * .7 * (1 - k) + 1; ctx.beginPath(); ctx.arc(x, y, b.r * cell * EASE.out(k), 0, 7); ctx.stroke();
+        ctx.fillStyle = '#fff6cf'; ctx.globalAlpha = Math.max(0, .9 - k * 2.5); ctx.beginPath(); ctx.arc(x, y, b.r * cell * .6, 0, 7); ctx.fill();
+      } else if (b.kind === 'halo') {
+        ctx.globalAlpha = 1 - k; ctx.strokeStyle = '#ffe14d'; ctx.lineWidth = cell * .16 * (1 - k) + 1; ctx.beginPath(); ctx.arc(x, y, cell * (.3 + .8 * EASE.out(k)), 0, 7); ctx.stroke();
+      } else if (b.kind === 'slash') { // удар летит от монстра к сердцу
+        const e = Math.min(1, b.t / .11), tail = Math.max(0, (b.t - .08) / .16); ctx.lineCap = 'round';
+        for (const [w, c] of [[16, '#3a1410'], [10, '#ff5a36'], [4, '#fff6cf']]) { ctx.strokeStyle = c; ctx.lineWidth = w * (1 - k * .5); ctx.beginPath(); ctx.moveTo(lerp(b.x0, b.x1, tail), lerp(b.y0, b.y1, tail)); ctx.lineTo(lerp(b.x0, b.x1, e), lerp(b.y0, b.y1, e)); ctx.stroke(); }
+      } else if (b.kind === 'line') {
+        const e = EASE.out(Math.min(1, k * 2)); ctx.globalAlpha = 1 - k; ctx.lineCap = 'round';
+        for (const [w, c] of [[7, '#8a4fc4'], [3, '#fff']]) { ctx.strokeStyle = c; ctx.lineWidth = w; ctx.beginPath(); ctx.moveTo(x, y); ctx.lineTo(lerp(x, px(b.x2), e), lerp(y, py(b.y2), e)); ctx.stroke(); }
+      } else if (b.kind === 'pan') { ctx.translate(b.p.x, b.p.y); ctx.rotate(b.p.r); const s = 150; ctx.drawImage(Art.sprite('icon:pan', s * dpr), -s / 2, -s / 2, s, s); }
+      ctx.restore();
+    }
+
+    if (fin) { // счёт на месте монстра
+      const f = foePos(), left = g.score - fin.shown; fin.shown = left < 5 ? g.score : fin.shown + left * Math.min(1, dt * 7); fin.beat *= Math.pow(.01, dt);
+      const text = num3(fin.shown); let size = 56 * (1 + .12 * fin.beat); ctx.textAlign = 'center'; ctx.lineJoin = 'round';
+      ctx.font = '400 ' + size + DELA; size *= Math.min(1, (VW - 60) / ctx.measureText(text).width);
+      for (const [t, s, y] of [[Lang.t('Очки'), 22, f.y - 46], [text, size, f.y + 8]]) { ctx.font = '400 ' + s + DELA; ctx.lineWidth = s * .24; ctx.strokeStyle = '#3a1410'; ctx.strokeText(t, f.x, y); ctx.fillStyle = '#ffe9b8'; ctx.fillText(t, f.x, y); }
+    }
+    flying = flying.filter(f => {
+      f.t += dt; const k = Math.min(1, f.t / f.ms), e = k * k * (3 - 2 * k) * .4 + k * k * .6;
+      if (k >= 1) { f.land(f); return false; }
+      const x = lerp(f.x0, f.x1, e) + f.bend * Math.sin(k * Math.PI), y = lerp(f.y0, f.y1, e);
+      if (f.trail && !calm) parts.push({ x: x + rnd(-4, 4), y: y + rnd(-4, 4), vx: rnd(-30, 30), vy: rnd(0, 60), r: rnd(3, 7), color: pick(['#ff8c2e', '#ffd25a', '#fff0c2']), life: .35, t: 0 });
+      blit(f.key, x, y, cell * lerp(.95, .72, k) * (f.size || 1), (f.rot || 0) + f.spin * k);
+      return true;
+    });
+    parts = parts.filter(p => {
+      p.t += dt; if (p.t > p.life) return false;
+      p.vy += 520 * dt; p.x += p.vx * dt; p.y += p.vy * dt;
+      ctx.fillStyle = p.color; ctx.beginPath(); ctx.arc(p.x, p.y, p.r * (1 - p.t / p.life), 0, 7); ctx.fill(); return true;
+    });
+    texts = texts.filter(t => {
+      t.t += dt; t.hold -= dt; if (t.hold > 0 && t.t > .2) t.t = .2; t.pop *= Math.pow(.0005, dt);
+      const k = t.t / t.life; if (k > 1) return false;
+      ctx.globalAlpha = Math.min(1, (1 - k) * 3); text(t.text, Math.max(t.half, Math.min(VW - t.half, t.x)), t.y - 42 * EASE.out(k), t.size * EASE.back(Math.min(1, k * 6)) * (1 + .2 * t.pop), t.color); ctx.globalAlpha = 1; return true;
+    });
+    if (Math.abs(flash) > .03 && !calm) { ctx.globalAlpha = Math.abs(flash) * .45; ctx.fillStyle = flash > 0 ? '#fff' : '#ff2a1a'; ctx.fillRect(-30, -30, VW + 60, VH + 60); ctx.globalAlpha = 1; }
+  }
+
+  let prev = 0;
+  let fidget = 0;
+  function frame(now) {
+    let dt = Math.max(0, Math.min(.05, (now - prev) / 1000 || 0)); prev = now;
+    if (map.on) return map.frame(dt);
+    if (menuOn) return drawMenu(dt);
+    if (!g) return;
+    haltAgo += dt; if (halt > 0) { halt -= dt; dt *= .05; }
+    if (fin) dt *= fin.rush;
+    grab.k = Math.max(0, Math.min(1, grab.k + (down && !busy ? dt : -dt) / .08)); glow = Math.max(0, glow - dt / .22); foe.white -= dt; foe.dizzy -= dt;
+    spring('ox', 0, dt); spring('tilt', 0, dt);
+    for (const t of [...tweens]) {
+      if (!tweens.has(t)) continue;
+      t.at += dt * 1000; if (t.at < 0) continue;
+      if (!t.from) { t.from = {}; for (const k in t.to) t.from[k] = t.o[k]; }
+      const k = Math.min(1, t.at / t.ms), e = k === 1 ? 1 : t.ease(k);
+      for (const p in t.to) t.o[p] = lerp(t.from[p], t.to[p], e);
+      if (k === 1) { tweens.delete(t); t.done(); }
+    }
+    foe.t += dt; foe.hit = Math.max(0, foe.hit - dt * 2.6); shake = shake < .4 ? 0 : shake * Math.pow(.004, dt); flash *= Math.pow(.004, dt);
+    if (!foe.attack && !over) { spring('sx', 1, dt); spring('sy', 1, dt); }
+    const look = picked >= 0 ? { x: (picked % W - 3.5) / 3.5, y: 1 } : { x: Math.sin(foe.t * .7) * .6, y: .5 };
+    foe.lookX = lerp(foe.lookX, look.x, dt * 6); foe.lookY = lerp(foe.lookY, look.y, dt * 6);
+    if (!busy && !over && !$('dlg').classList.contains('on') && (idle += dt) > 4.5 && !hint) {
+      const all = g.allMoves().map(m => [m, worth(m)]).sort((a, b) => b[1] - a[1]), m = all.length && all[0][0];
+      if (m) hint = { ids: [g.cells[m[0]].id, g.cells[m[1]].id], d: [m[1] % W - m[0] % W, ((m[1] / W) | 0) - ((m[0] / W) | 0)] };
+    }
+    if (!calm && !busy && !over && !down && !hint && (fidget += dt) > 2.5) { // поле живёт: иногда качнётся одна фишка
+      fidget = 0; const s = pick([...sprites.values()].filter(s => s.cell.t === 'tile' && !s.cell.sp));
+      if (s) tween(s, { r: .1 }, 110).then(() => tween(s, { r: -.08 }, 150, 'io')).then(() => tween(s, { r: 0 }, 140, 'io'));
+    }
+    tick(dt);
+    draw(dt);
+  }
+  // Насколько хорош ход: пара усилялок, новая усилялка, слабость монстра, лечение, когда здоровья мало.
+  function worth([a, b]) {
+    const c = g.cells, A = c[a], B = c[b]; if (A.sp && B.sp) return 99;
+    c[a] = B; c[b] = A; let n = 0;
+    for (const q of g.findGroups()) n += q.cells.size * (q.c === g.weak ? 2 : q.c === 4 ? (g.heroHp < g.heroMax / 2 ? 2.5 : .3) : 1) + (g.rewardFor(q, [a, b]) ? 6 : 0);
+    c[a] = A; c[b] = B; return n;
+  }
+  // Когда на поле ничего не происходит, рисуем вдвое реже: меньше греется телефон.
+  let skipped = false;
+  const resting = () => !map.on && (menuOn || !busy && !tweens.size && !parts.length && !beams.length && !texts.length && !flying.length && shake < .4 && !foe.hit && !foe.attack && picked < 0);
+  const loop = now => {
+    if (!skipped && now - prev < 30 && resting()) skipped = true; else { skipped = false; frame(now); }
+    requestAnimationFrame(loop);
+  };
+
+  // ---------- запуск ----------
+  $('pause').append(icon('icon:pause')); $('me').prepend(icon('icon:heart'));
+  $('b-pan').querySelector('i').append(icon('icon:pan')); for (const b of ['fork', 'pepper', 'shuffle']) $('b-' + b).prepend(icon('icon:' + b));
+  let loaded; const pictures = new Promise(ok => { loaded = ok; }), wait1 = ms => new Promise(ok => setTimeout(ok, ms));
+  Art.load(() => { room = menuRoom = null; whites = {}; if (g) Art.warmPoses(g.level.enemy.kind); if (menuOn) plate(); map.redraw(); cardFoe($('card').querySelector('.foe')?.dataset.kind); }, (done, all) => { boot.step(done / all); if (done >= all) loaded(); });
+  if (document.fonts) document.fonts.load('400 20px Dela', 'Бой 12');
+  const sizes = new ResizeObserver(() => { if (g) layout(); });
+  for (const id of ['app', 'top', 'boost']) sizes.observe($(id)); // вырез камеры меняет высоту панелей
+  num = next(); menu(); Sound.start();
+  addEventListener('pointerdown', Sound.start, { capture: true, once: true }); // браузер разрешает звук только после нажатия
+  requestAnimationFrame(loop);
+  // Для проверок из консоли.
+  self.__game = { menu, map, boot, goBack, toast, settings, pauseMenu, get g() { return g; }, get busy() { return busy; }, get over() { return over; }, doSwap, startLevel, panHit, choose, useBoost, hud, frame, victory, levels, offerDaily, save, enemyActs, defeat, finishTurn, clock, get run() { return run; }, get shown() { return { foe: shownFoe, me: shownMe, held }; }, sprites };
+  Update.onFresh = () => toast('Игра обновлена');
+  // Показываем не меньше секунды, чтобы экран не мигал, и не дольше восьми, даже если картинка застряла.
+  const started = Update.start().catch(() => {});
+  Promise.all([Promise.race([Promise.all([pictures, started, document.fonts ? document.fonts.ready : 0]), wait1(8000)]), wait1(1000)]).then(() => { if (Update.applying) { boot.show('Ставлю обновление'); return wait1(8000).then(boot.hide); } boot.hide(); });
+}
