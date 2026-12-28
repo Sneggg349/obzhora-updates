@@ -1,0 +1,102 @@
+// Забег: боссы подряд, после каждой победы усиление на выбор. Без DOM, этими же правилами играет бот в tools/run.js.
+(function (root) {
+  'use strict';
+  const node = typeof module !== 'undefined' && module.exports;
+  const { makeRng } = node ? require('./engine.js') : root.Engine;
+
+  // up: что меняется в прокачке движка, mods: особые правила, max: сколько раз можно взять за забег, heal: сразу вернуть здоровье,
+  // boost: усилялок каждого вида в запас, rare: 0 обычное, 1 редкое, 2 особое (меняет правила игры), tag: с чем сочетается.
+  const PERKS = {
+    f0: { icon: 'tile:0', name: 'Острый помидор', text: 'Помидоры бьют вдвое сильнее', max: 3, tag: 'food', up: { f0: 10 } },
+    f1: { icon: 'tile:1', name: 'Выдержанный сыр', text: 'Сыр бьёт вдвое сильнее', max: 3, tag: 'food', up: { f1: 10 } },
+    f2: { icon: 'tile:2', name: 'Дикая брокколи', text: 'Брокколи бьёт вдвое сильнее', max: 3, tag: 'food', up: { f2: 10 } },
+    f3: { icon: 'tile:3', name: 'Морской укус', text: 'Рыбки бьют вдвое сильнее', max: 3, tag: 'food', up: { f3: 10 } },
+    food: { icon: 'icon:salt', name: 'Щепотка соли', text: 'Вся еда бьёт на треть сильнее', max: 4, tag: 'food', up: { f0: 3, f1: 3, f2: 3, f3: 3 } },
+    heal: { icon: 'tile:4', name: 'Сахарная глазурь', text: 'Пончики лечат на 40% лучше', max: 3, tag: 'sweet', up: { f4: 4 } },
+    pan: { icon: 'icon:pan', name: 'Чугунное дно', text: 'Сковорода бьёт на 200 сильнее', max: 3, tag: 'pan', up: { pan: 8 } },
+    hp: { icon: 'icon:heart', name: 'Плотный ужин', text: 'Здоровья больше на 25', max: 4, tag: 'tank', up: { hp: 5 }, heal: 25 },
+    rest: { icon: 'icon:sandwich', name: 'Перекус', text: 'Сразу вернуть 50 здоровья', max: 99, tag: '', heal: 50 },
+    kit: { icon: 'icon:fork', name: 'Запасной набор', text: 'По одной вилке, перчику и венчику в запас', max: 9, tag: '', boost: 1 },
+    blast: { icon: 'sp:bomb:-1', name: 'Больше пороха', text: 'Взрывы бьют на 75% сильнее', max: 3, tag: 'blast', mods: { blast: .75 } },
+    weak: { icon: 'icon:target', name: 'Больное место', text: 'Еда, которой боится босс, бьёт ещё сильнее', max: 2, tag: 'food', mods: { weak: 2 } },
+    armor: { icon: 'box:2', name: 'Толстый фартук', text: 'Удары боссов слабее на 12%', max: 3, tag: 'tank', mods: { armor: .12 } },
+    slow: { icon: 'icon:clock', name: 'Фора', text: 'Первый удар босса на 2 хода позже', max: 2, tag: 'tank', mods: { slow: 2 } },
+
+    charge: { rare: 1, icon: 'icon:burner', name: 'Быстрый огонь', text: 'Сковорода заряжается на четверть быстрее', max: 2, tag: 'pan', mods: { charge: 1 } },
+    start: { rare: 1, icon: 'sp:rocketH:-1', name: 'Заготовки', text: 'Каждый бой начинается с двух усилялок', max: 2, tag: 'blast', mods: { start: 2 } },
+    forge: { rare: 1, icon: 'icon:whisk', name: 'Кухонная магия', text: 'Каждые 4 хода еда превращается в бомбу', max: 2, tag: 'blast', mods: { forge: 1 } },
+    chain: { rare: 1, icon: 'icon:sausages', name: 'Цепная реакция', text: 'Цепочки растут в силе вдвое быстрее', max: 2, tag: 'chain', mods: { chain: .25 } },
+    leech: { rare: 1, icon: 'icon:mouth', name: 'Жадный рот', text: 'Каждые 200 урона лечат на 1', max: 2, tag: 'sweet', mods: { leech: 1 / 200 } },
+    donut: { rare: 1, icon: 'tile:4', name: 'Едкий крем', text: 'Пончики не только лечат, но и бьют', max: 1, tag: 'sweet', mods: { donut: 1 } },
+    over: { rare: 1, icon: 'icon:heart', name: 'Сладкий перебор', text: 'Лечишься при полном здоровье? Излишек бьёт босса', max: 1, tag: 'sweet', mods: { over: 1 } },
+    third: { rare: 1, icon: 'icon:star', name: 'Кураж', text: 'С третьей волны цепочки урон двойной', max: 1, tag: 'chain', mods: { third: 1 } },
+    feed: { rare: 1, icon: 'sp:bomb:-1', name: 'Жар от взрывов', text: 'Каждый взрыв заряжает сковороду', max: 1, tag: 'pan', mods: { feed: 1 } },
+    panheal: { rare: 1, icon: 'icon:pan', name: 'Сытный удар', text: 'Удар сковородой лечит на 8', max: 1, tag: 'pan', mods: { panheal: 1 } },
+    thorns: { rare: 1, icon: 'tile:3', name: 'Колючий фартук', text: 'Босс получает сдачу за каждый свой удар', max: 1, tag: 'tank', mods: { thorns: 1 } },
+    cover: { rare: 1, icon: 'icon:lid', name: 'Крышка-щит', text: 'Взрыв прямо перед ударом босса гасит удар целиком', max: 1, tag: 'blast', mods: { cover: 1 } },
+    first: { rare: 1, icon: 'icon:flag', name: 'Первое блюдо', text: 'Первый ход каждого боя бьёт втрое сильнее', max: 1, tag: 'chain', mods: { first: 1 } },
+    hunt: { rare: 1, icon: 'icon:broken', name: 'Добивание', text: 'Когда у босса меньше 15% здоровья, он падает сразу', max: 1, tag: 'food', mods: { hunt: 1 } },
+    last: { rare: 1, icon: 'icon:pepper', name: 'На последнем дыхании', text: 'Когда у тебя меньше 35% здоровья, урон двойной', max: 1, tag: 'tank', mods: { last: 1 } },
+
+    cross: { rare: 2, icon: 'sp:rocketV:-1', name: 'Перекрёсток', text: 'Каждая ракета сметает и ряд, и столбец', max: 1, tag: 'blast', mods: { cross: 1 } },
+    big: { rare: 2, icon: 'sp:bomb:-1', name: 'Двойной заряд', text: 'Бомбы взрывают поле 5×5', max: 1, tag: 'blast', mods: { big: 1 } },
+    bombs: { rare: 2, icon: 'sp:bomb:-1', name: 'Бомбовый повар', text: 'Четыре в ряд дают бомбу вместо ракеты', max: 1, tag: 'blast', mods: { bombs: 1 } },
+    diet: { rare: 2, icon: 'tile:3', name: 'Короткое меню', text: 'Рыбка падает вдвое реже, цепочек больше', max: 1, tag: 'chain', mods: { diet: 1 } },
+    panbomb: { rare: 2, icon: 'icon:pan', name: 'Сковорода с сюрпризом', text: 'После удара сковородой две фишки станут бомбами', max: 1, tag: 'pan', mods: { panbomb: 1 } },
+    candy: { rare: 2, icon: 'sp:rainbow:-1', name: 'Леденцовая фабрика', text: 'Каждые 12 ходов на поле появляется леденец', max: 1, tag: 'blast', mods: { candy: 1 } },
+    clinch: { rare: 2, icon: 'icon:heart', name: 'Второе дыхание', text: 'Раз за бой смертельный удар оставляет 10 здоровья', max: 1, tag: 'tank', mods: { clinch: 1 } },
+    glass: { rare: 2, icon: 'icon:glass', name: 'Стеклянный повар', text: 'Урон двойной, но здоровья меньше на 25', max: 1, tag: 'food', up: { hp: -5 }, mods: { glass: 1 } },
+    heavy: { rare: 2, icon: 'icon:hammer', name: 'Тяжёлая рука', text: 'Тройки бьют слабее, а четвёрки и взрывы вдвое сильнее', max: 1, tag: 'blast', mods: { heavy: 1 } }
+  };
+  const REST = 15; // столько здоровья возвращается после победы
+  // Удар растёт в разы, как и здоровье: иначе любая защита со временем побеждает.
+  const FINAL = 10, hpOf = i => 50 * Math.round(1500 * 1.2 ** i * (i === FINAL - 1 ? 1.3 : 1) / 50), biteOf = i => Math.max(6.5 + .55 * i, 6.5 * 1.12 ** i);
+  const HARD = { hp: 1.3, dmg: 1.15, coins: 30 }; // злой босс: крепче, зато после него карточки не ниже редких и ещё одна замена карточек
+  // Три разных усиления одной темы дают награду за набор.
+  const SETS = {
+    food: { name: 'Гурман', text: 'Слабость босса бьёт ещё сильнее', mods: { weak: 1 } }, sweet: { name: 'Сладкоежка', text: 'После боя возвращается на 10 здоровья больше', mods: { dessert: 10 } },
+    pan: { name: 'Шеф-повар', text: 'Бой начинается с половиной заряда сковороды', mods: { warm: 1 } }, blast: { name: 'Подрывник', text: 'В начале боя на поле ещё одна усилялка', mods: { start: 1 } },
+    chain: { name: 'Цепочник', text: 'Цепочки растут в силе ещё быстрее', mods: { chain: .25 } }, tank: { name: 'Крепыш', text: 'Удары боссов слабее ещё на 8%', mods: { armor: .08 } }
+  };
+
+  const Run = {
+    PERKS, REST, FINAL, SETS,
+    fresh(seed) { const run = { seed, beaten: 0, hp: 100, picks: {}, score: 0, swaps: 1, angry: 0 }; run.offer = Run.offer(run); return run; }, // первое усиление ещё до первого босса
+    // Сколько разных усилений темы собрано и какие наборы готовы.
+    count: (run, tag) => Object.keys(run.picks).filter(id => PERKS[id].tag === tag).length,
+    sets: run => Object.keys(SETS).filter(tag => Run.count(run, tag) >= 3),
+    // Прокачка для движка из выбранных усилений и собранных наборов.
+    gear(run) {
+      const up = { mods: {} }, add = (from, to, n) => { for (const k in from || {}) to[k] = (to[k] || 0) + from[k] * n; };
+      for (const id in run.picks) { add(PERKS[id].up, up, run.picks[id]); add(PERKS[id].mods, up.mods, run.picks[id]); }
+      for (const tag of Run.sets(run)) add(SETS[tag].mods, up.mods, 1);
+      return up;
+    },
+    max: run => 100 + 5 * (Run.gear(run).hp || 0),
+    // Сначала четыре босса из первых десяти, дальше остальные вперемешку. Порядок зависит только от seed. hard: злой босс из второй двери.
+    foe(run, levels, hard = !!run.hard) {
+      const first = levels.filter(l => l.boss && l.n <= 200), rng = makeRng(run.seed);
+      const mix = a => { a = a.slice(); for (let k = a.length - 1; k > 0; k--) { const j = Math.floor(rng() * (k + 1)); [a[k], a[j]] = [a[j], a[k]]; } return a; };
+      const easy = mix(first.slice(0, 10)), order = [...easy.slice(0, 4), ...mix([...easy.slice(4), ...first.slice(10)])], i = run.beaten, l = order[(i + (hard ? 20 : 0)) % order.length], e = l.enemy;
+      return { n: 0, boss: true, run: true, heroHp: 100, colors: 5, boxes: [], enemy: { kind: e.kind, weak: e.weak, every: e.every, powers: e.powers, ...(hard ? { angry: true } : {}), hp: 50 * Math.round(hpOf(i) * (hard ? HARD.hp : 1) / 50), dmg: Math.round(biteOf(i) * e.every * (hard ? HARD.dmg : 1)) } };
+    },
+    // Перед первым боссом и после каждого третьего все карточки особые. Иначе чем дальше, тем чаще редкие.
+    offer(run) {
+      const rng = makeRng(run.seed * 31 + run.beaten * 977 + 5 + (run.rolls || 0) * 131), out = [], grand = run.beaten % 3 === 0 && run.beaten < 13;
+      const fits = id => !out.includes(id) && (run.picks[id] || 0) < PERKS[id].max && (id !== 'rest' || run.hp < Run.max(run) - 30), of = k => Object.keys(PERKS).filter(id => (PERKS[id].rare || 0) === k && fits(id));
+      while (out.length < 3) {
+        const roll = rng(), want = grand ? 2 : roll < .06 ? 2 : run.bonus || roll < .42 + Math.min(.2, run.beaten * .02) ? 1 : 0;
+        const pool = [want, 1, 0].map(of).find(p => p.length); out.push(pool[Math.floor(rng() * pool.length)]);
+      }
+      return out;
+    },
+    // Другие три карточки вместо предложенных.
+    reroll(run) { if (run.swaps) run.swaps--; run.rolls = (run.rolls || 0) + 1; run.offer = Run.offer(run); },
+    // Есть ли в сборке усиление той же темы.
+    pairs: (run, id) => !!PERKS[id].tag && Object.keys(run.picks).some(k => k !== id && PERKS[k].tag === PERKS[id].tag),
+    win(run, hp, score) { run.beaten++; run.score += score; run.hp = Math.min(Run.max(run), hp + REST + (Run.gear(run).mods.dessert || 0)); run.bonus = !!run.hard; if (run.hard) { run.angry = (run.angry || 0) + 1; run.swaps = (run.swaps || 0) + 1; } delete run.hard; run.offer = Run.offer(run); delete run.fight; },
+    pick(run, id) { run.picks[id] = (run.picks[id] || 0) + 1; run.hp = Math.min(Run.max(run), run.hp + (PERKS[id].heal || 0)); if (run.boost) for (const k in run.boost) run.boost[k] += PERKS[id].boost || 0; delete run.offer; },
+    coins: run => run.beaten * 40 + (run.angry || 0) * HARD.coins + (run.beaten >= FINAL ? 300 : 0)
+  };
+  if (node) module.exports = Run; else root.Run = Run;
+})(typeof self !== 'undefined' ? self : this);
