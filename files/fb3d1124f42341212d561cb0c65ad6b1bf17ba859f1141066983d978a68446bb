@@ -1,0 +1,23 @@
+// Команда: побеждённого босса зовут за звёзды и учат за монеты. В бой идёт один и сам помогает раз в несколько ходов.
+// Без DOM: этими же числами пользуется бот. every: раз в сколько ходов, n: сила, по пяти уровням.
+(function (root) {
+  'use strict';
+  const MAX = 5, TEACH = [0, 200, 400, 700, 1000]; // цена следующего уровня
+  const CREW = {
+    crab: { stars: 10, every: [14, 13, 12, 11, 10] },
+    wizard: { stars: 25, every: [13, 12, 11, 10, 9] },
+    icecream: { stars: 45, every: [14, 13, 12, 11, 10] },
+    chili: { stars: 70, every: [5, 5, 5, 5, 5], n: [80, 120, 160, 200, 240] },
+    raccoon: { stars: 100, every: [5, 5, 5, 5, 5], n: [6, 8, 10, 12, 14] },
+    toaster: { stars: 140, every: [6, 6, 6, 6, 6], n: [15, 18, 21, 24, 27] },
+    king: { stars: 200, every: [26, 25, 20, 19, 18] },
+    garlic: { stars: 250, every: [5, 5, 5, 5, 5], n: [3, 4, 5, 6, 7] }
+  };
+  const ORDER = Object.keys(CREW);
+  const price = level => (level >= MAX ? Infinity : TEACH[level]);
+  const gear = (id, level) => { const c = CREW[id]; return c && level ? { id, every: c.every[level - 1], n: c.n ? c.n[level - 1] : 0 } : null; };
+  // С кем обычный игрок приходит на уровень n. Уровни до 250-го подобраны без помощника, дальше с ним.
+  const par = n => (n > 250 ? gear('crab', 3) : null);
+  const api = { MAX, CREW, ORDER, price, gear, par };
+  if (typeof module !== 'undefined' && module.exports) module.exports = api; else root.Team = api;
+})(typeof self !== 'undefined' ? self : this);
