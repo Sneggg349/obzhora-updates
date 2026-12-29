@@ -1,7 +1,7 @@
 {
- "version": "0.30.0",
+ "version": "0.30.1",
  "minNative": "1.0",
- "notes": "Новые цели: продержись, спаси повара, две волны",
+ "notes": "Английское название игры теперь Kitchen Mayhem",
  "base": "https://raw.githubusercontent.com/Sneggg349/obzhora-updates/main/files/",
  "files": {
   "ads.js": "c4ce4aa2fbbe6dfef0b5574d1aab0c7d2cc624572a639660b094e6699a44cca2",
@@ -11,7 +11,7 @@
   "fit.js": "37e233c3495b322f2b57e40c941011a2d5e858797b773b0fcdde1e5faa95fad9",
   "home.js": "68739c95a5931d2209e7fe67aeb694112bec749621456d9f4144c7f47828f8c6",
   "index.html": "4ecb1f116c43813b2e2df8fb68a3a9c0bb5a1a8c6f3736df6f3ac63287b9b7a1",
-  "lang.js": "92fb89b1405867323498b50487c3a3e18d727c8ea8da30813c77addececcf77e",
+  "lang.js": "8f09b5c65c3e7a5e918f45f5f82f9acf79d86dd12811563f31a3af02d4f90f65",
   "lessons.js": "fb830e29580df8a7f93358927fae9edce99c847abd26aca90377c3c288b10c17",
   "levels.js": "938fdd47fdb35d04787a80be128fac8019ee31e53ae010ef3ae5d21f6925a2b6",
   "main.js": "c3722f30e1b420bd5844ed28739548a84e00c6ae6caa418fc3940210cf96f370",
@@ -21,7 +21,7 @@
   "team.js": "fb3d1124f42341212d561cb0c65ad6b1bf17ba859f1141066983d978a68446bb",
   "update.js": "da193ec6b627102e8bf415f75a69cf06021a647cff06d70d43c2aaf061251f4f",
   "upgrades.js": "b9c24a2a624d9c710ac8b165b9d5adb3f0c626638bec36017c0df4cc084225df",
-  "version.js": "b54b6160ead165d758a86f4d021538111e79be2bb7d39ced7b49180e2bdf2c4c",
+  "version.js": "12b027f3f8c6d25dc5c56b5472c8a345671405b9d6b52b66e1b47cd4b319aa60",
   "assets/ready.json": "e12d1c3c1936ce648d40fafe60c35ad1aaaf05fe3447c39b4013b8a3ccd2dc4a",
   "fonts/head-cyrillic.woff2": "1f1793330b8045940f0cca8e92ce85e5267fa64e50cffc9f78cf44f13c2a3aa3",
   "fonts/head-latin.woff2": "e93c1c7edb0f63cef0158a90d9a4d32393b84ae0d99b4de69da5ef0a571e0492",
