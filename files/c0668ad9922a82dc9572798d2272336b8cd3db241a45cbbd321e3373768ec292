@@ -1,0 +1,61 @@
+// Реклама за награду. В сборке для Google Play это ролики AdMob (номера вписывает tools/play.js в self.STORE.ads).
+// В тестовой сборке и в браузере рекламы нет: real=false, и награда выдаётся сразу.
+(function (root) {
+  const cfg = root.STORE && root.STORE.ads, cap = root.Capacitor;
+  const sdk = cfg && cap && cap.isNativePlatform && cap.isNativePlatform() && cap.Plugins && cap.Plugins.AdMob;
+  const FRESH = 50 * 60e3; // Google считает загруженный ролик годным час
+  let allowed = false, begun = null, loading = null, loadedAt = 0, shut = () => {};
+  const limit = (p, ms) => { let t; return Promise.race([p, new Promise((ok, no) => { t = setTimeout(() => no(new Error('долго')), ms); })]).finally(() => clearTimeout(t)); };
+  const fresh = () => loadedAt && Date.now() - loadedAt < FRESH;
+  const learn = info => { allowed = !!info.canRequestAds; Ads.options = info.privacyOptionsRequirementStatus === 'REQUIRED'; return allowed; };
+
+  // Согласие: в Европе Google требует спросить до первого запроса рекламы. Окно показываем, только когда игрок сам захотел ролик.
+  async function consent(form) {
+    const info = await limit(sdk.requestConsentInfo(), 10000);
+    return learn(!info.canRequestAds && form && info.isConsentFormAvailable ? await sdk.showConsentForm() : info);
+  }
+  function load() {
+    if (fresh()) return Promise.resolve();
+    if (!begun) { begun = sdk.initialize({ maxAdContentRating: 'Teen' }); begun.catch(() => { begun = null; }); }
+    if (!loading) {
+      loading = begun.then(() => sdk.prepareRewardVideoAd({ adId: cfg.unit, isTesting: !!cfg.test, immersiveMode: true })).then(() => { loadedAt = Date.now(); });
+      const free = () => { loading = null; }; loading.then(free, free);
+    }
+    return loading;
+  }
+  // Заранее грузим только в спокойную минуту: Ads.calm() решает игра.
+  let waiting = false;
+  function soon(job) {
+    if (waiting) return waiting;
+    const free = () => { waiting = false; };
+    waiting = new Promise(ok => { const look = () => (Ads.calm() ? ok() : setTimeout(look, 1000)); look(); }).then(job); waiting.then(free, free);
+    return waiting;
+  }
+  // place: revive, coins, chest, boost, reroll. Ответ true, только если ролик досмотрели.
+  async function show() {
+    if (!fresh()) {
+      Ads.onWait();
+      if (!allowed && !await consent(true)) return false;
+      await limit(load(), 15000);
+    }
+    const closed = new Promise(ok => { shut = ok; }); let won = false;
+    loadedAt = 0;
+    try { await sdk.showRewardVideoAd(); won = true; await closed; } catch (e) { console.warn('Реклама:', e && e.message); }
+    soon(load).catch(() => {});
+    return won;
+  }
+  const Ads = root.Ads = {
+    real: !!sdk, options: false, onWait() {}, calm: () => true, show: async () => true,
+    start: async () => {}, // при запуске: узнать о согласии и заранее загрузить ролик
+    privacy: async () => {} // изменить своё согласие
+  };
+  if (!sdk) return;
+  sdk.addListener('onRewardedVideoAdDismissed', () => shut());
+  sdk.addListener('onRewardedVideoAdFailedToShow', () => shut());
+  Ads.show = show;
+  Ads.start = async () => {
+    try { await soon(async () => { if (await consent(false)) await load(); }); } catch (e) { console.warn('Реклама:', e && e.message); }
+    if (cfg.test) setTimeout(() => show().then(ok => console.log(ok ? 'Реклама: награда получена' : 'Реклама: без награды'), e => console.log('Реклама: не показалась ' + (e && e.message))), 5000); // проверка на эмуляторе
+  };
+  Ads.privacy = async () => { await sdk.showPrivacyOptionsForm(); loadedAt = 0; if (await consent(false)) soon(load).catch(() => {}); };
+})(typeof self !== 'undefined' ? self : globalThis);
