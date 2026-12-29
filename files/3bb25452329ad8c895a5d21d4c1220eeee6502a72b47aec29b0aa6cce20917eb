@@ -1,0 +1,185 @@
+// Звук. Файлы из assets/audio/, перечисленные в ready.json, заменяют синтезированные заглушки:
+// audio/music_menu.mp3 (загрузка, меню и карта), audio/music_game*.mp3 и audio/music_boss*.mp3 (чередуются от уровня к уровню) и эффекты audio/fx/<имя>.mp3 с вариантами audio/fx/<имя>_2.mp3, _3 и так далее.
+(function (root) {
+  'use strict';
+  let ctx, out, fxBus, musicBus, noiseBuf, timer, step = 0, nextAt = 0, kind = 'game', boss = false, want = false, loopTimer;
+  let playing = [], held = false;
+  let tracks = null, song = 0, loaded = { name: '', buf: null }; // в памяти только один трек: раскодированный он занимает около 30 МБ
+  const samples = {}, lastPick = {}, on = { fx: true, music: true };
+  const midi = n => 440 * Math.pow(2, (n - 69) / 12);
+  const PENTA = [0, 2, 4, 7, 9];
+  const note = k => 60 + 12 * Math.floor(k / 5) + PENTA[((k % 5) + 5) % 5];
+
+  function start() { // в приложении звучит сразу, браузер молчит до первого нажатия
+    if (ctx) { if (ctx.state !== 'running' && !held) ctx.resume(); return; }
+    const AC = self.AudioContext || self.webkitAudioContext;
+    if (!AC) return;
+    ctx = new AC();
+    out = ctx.createDynamicsCompressor(); out.threshold.value = -14; out.connect(ctx.destination);
+    fxBus = ctx.createGain(); fxBus.connect(out);
+    musicBus = ctx.createGain(); musicBus.connect(out);
+    apply();
+    noiseBuf = ctx.createBuffer(1, ctx.sampleRate, ctx.sampleRate);
+    const d = noiseBuf.getChannelData(0); for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
+    fetch('assets/ready.json').then(r => (r.ok ? r.json() : [])).catch(() => []).then(list => {
+      tracks = list.filter(n => n.startsWith('audio/music_'));
+      if (want) { const t = theme; music(kind, song, t && THEMES[t].split(' ')[0]); }
+      list.filter(n => n.startsWith('audio/') && !tracks.includes(n)).forEach(n =>
+      fetch('assets/' + n).then(r => { if (!r.ok) throw new Error(n); return r.arrayBuffer(); }).then(b => ctx.decodeAudioData(b)).then(b => {
+        const fx = /^audio\/(?:fx\/)?([a-z]+)(?:_\d+)?\.\w+$/.exec(n);
+        if (fx) (samples[fx[1]] = samples[fx[1]] || []).push(b);
+      }).catch(e => console.warn('звук не загрузился', n, e)));
+    });
+  }
+  function apply() { if (ctx) { fxBus.gain.value = on.fx ? .8 : 0; musicBus.gain.value = on.music ? .32 : 0; } }
+
+  function tone(f, t, dur, vol, type = 'sine', to, bus = fxBus) {
+    const o = ctx.createOscillator(), g = ctx.createGain();
+    o.type = type; o.frequency.setValueAtTime(f, t); if (to) o.frequency.exponentialRampToValueAtTime(to, t + dur);
+    g.gain.setValueAtTime(.0001, t); g.gain.linearRampToValueAtTime(vol, t + .004); g.gain.exponentialRampToValueAtTime(.0001, t + dur);
+    o.connect(g).connect(bus); o.start(t); o.stop(t + dur + .02);
+  }
+  function hiss(t, dur, vol, type, f, to, q = 1, bus = fxBus) {
+    const s = ctx.createBufferSource(), b = ctx.createBiquadFilter(), g = ctx.createGain();
+    s.buffer = noiseBuf; b.type = type; b.Q.value = q; b.frequency.setValueAtTime(f, t); if (to) b.frequency.exponentialRampToValueAtTime(to, t + dur);
+    g.gain.setValueAtTime(vol, t); g.gain.exponentialRampToValueAtTime(.0001, t + dur);
+    s.connect(b).connect(g).connect(bus); s.start(t, Math.random() * .5, dur + .02);
+  }
+  function marimba(n, t, vol, bus) { const f = midi(n); tone(f, t, .38, vol, 'sine', 0, bus); tone(f * 3.93, t, .09, vol * .35, 'sine', 0, bus); }
+  function growl(t, dur, f, vol) {
+    const o = ctx.createOscillator(), l = ctx.createOscillator(), lg = ctx.createGain(), b = ctx.createBiquadFilter(), g = ctx.createGain();
+    o.type = 'sawtooth'; o.frequency.setValueAtTime(f, t); o.frequency.linearRampToValueAtTime(f * 1.5, t + dur * .3); o.frequency.linearRampToValueAtTime(f * .6, t + dur);
+    l.frequency.value = 27; lg.gain.value = f * .25; l.connect(lg).connect(o.frequency);
+    b.type = 'bandpass'; b.Q.value = 2.5; b.frequency.setValueAtTime(350, t); b.frequency.linearRampToValueAtTime(1000, t + dur * .35); b.frequency.linearRampToValueAtTime(300, t + dur);
+    g.gain.setValueAtTime(.0001, t); g.gain.linearRampToValueAtTime(vol, t + .05); g.gain.exponentialRampToValueAtTime(.0001, t + dur);
+    o.connect(b).connect(g).connect(fxBus); o.start(t); l.start(t); o.stop(t + dur); l.stop(t + dur);
+  }
+
+  const last = {};
+  const FX = {
+    swap(t) { hiss(t, .09, .16, 'bandpass', 900, 2200, 2); },
+    no(t) { tone(220, t, .1, .22, 'triangle', 160); tone(165, t + .1, .14, .22, 'triangle', 120); },
+    pop(t, combo = 0) { for (let k = 0; k < 3; k++) marimba(note(5 + combo * 2 + k * 2), t + k * .05, .34, fxBus); hiss(t, .05, .2, 'highpass', 2600); },
+    splat(t) { hiss(t, .13, .3, 'lowpass', 1500, 180, 3); tone(170 + Math.random() * 70, t, .1, .24, 'sine', 65); },
+    crit(t) { hiss(t, .2, .42, 'lowpass', 2600, 200, 4); tone(240, t, .18, .36, 'square', 60); marimba(88, t, .2, fxBus); },
+    make(t) { [0, 4, 7, 12].forEach((k, i) => marimba(72 + k, t + i * .045, .26, fxBus)); },
+    rocket(t) { hiss(t, .38, .42, 'bandpass', 400, 5200, 1.4); tone(260, t, .32, .13, 'sawtooth', 1300); },
+    bomb(t) { tone(150, t, .5, .75, 'sine', 32); hiss(t, .42, .6, 'lowpass', 2400, 90); },
+    rainbow(t) { for (let k = 0; k < 9; k++) marimba(note(5 + k), t + k * .04, .24, fxBus); },
+    wood(t) { tone(330, t, .06, .3, 'square', 150); hiss(t, .12, .35, 'bandpass', 1100, 400, 2); },
+    heal(t) { [72, 76, 79, 84].forEach((n, i) => tone(midi(n), t + i * .06, .28, .12, 'triangle')); },
+    growl(t) { growl(t, .55, 95, .75); },
+    hurt(t) { tone(130, t, .28, .6, 'triangle', 42); hiss(t, .2, .4, 'lowpass', 900, 120); },
+    pan(t) { for (const [f, v] of [[523, .4], [1411, .3], [2230, .2], [3170, .12]]) tone(f, t, .95, v, 'sine', f * .985); hiss(t, .06, .6, 'highpass', 1800); tone(110, t, .3, .6, 'sine', 40); },
+    ready(t) { [67, 72, 79].forEach((n, i) => marimba(n, t + i * .08, .3, fxBus)); },
+    click(t) { marimba(79, t, .22, fxBus); },
+    win(t) { [60, 64, 67, 72, 67, 72, 76, 79].forEach((n, i) => { marimba(n, t + i * .11, .42, fxBus); tone(midi(n - 12), t + i * .11, .2, .12, 'triangle'); }); growl(t, .8, 60, .35); },
+    lose(t) { [67, 66, 65, 64].forEach((n, i) => { const at = t + i * .3; tone(midi(n - 7), at, i === 3 ? .9 : .28, .22, 'sawtooth', i === 3 ? midi(n - 10) : 0); }); }
+  };
+  function play(name, arg) {
+    if (!ctx || !on.fx || ctx.state !== 'running') return;
+    const now = ctx.currentTime;
+    if (last[name] && now - last[name] < .045) return; // не даём десяткам одинаковых звуков слиться в гул
+    last[name] = now;
+    if (samples[name]) sample(name, now, arg); else FX[name](now, arg);
+  }
+  // Файл звучит каждый раз чуть иначе и не повторяет прошлый вариант; хлопки повышаются вместе с цепочкой.
+  // Громкость эффектов относительно друг друга: частые тише, хлопок (главный звук) громче.
+  const LEVEL = { pop: 1.7, swap: 1.2, splat: .4, crit: .55, growl: .6, hurt: .8, heal: .5, wood: .8, no: .7, click: .6, ready: 1.4 };
+  function sample(name, t, combo) {
+    const set = samples[name];
+    let i = Math.floor(Math.random() * set.length);
+    if (set.length > 1 && i === lastPick[name]) i = (i + 1) % set.length;
+    lastPick[name] = i;
+    const s = ctx.createBufferSource(), steady = name === 'win' || name === 'lose';
+    s.buffer = set[i];
+    s.playbackRate.value = steady ? 1 : name === 'pop' ? Math.pow(2, Math.min(combo || 0, 6) * 2 / 12) : .95 + Math.random() * .1;
+    const v = ctx.createGain(); v.gain.value = LEVEL[name] || 1;
+    s.connect(v).connect(fxBus); s.start(t);
+  }
+
+  // Музыка: 4 такта аккордов, маримба, бас-пиццикато и кухонная перкуссия.
+  const SONG = { bass: [36, 45, 41, 43], chord: [[0, 4, 7], [9, 12, 16], [5, 9, 12], [7, 11, 14]] };
+  const BOSS = { bass: [33, 33, 41, 40], chord: [[9, 12, 16], [9, 12, 16], [5, 9, 12], [4, 8, 11]] };
+  const LEAD = [0, -1, 2, 1, -1, 2, 0, -1, 1, -1, 2, 2, -1, 0, 1, -1];
+  function tick() {
+    const beat = 60 / (boss ? 126 : 102) / 4;
+    while (nextAt < ctx.currentTime + .2) {
+      const s = boss ? BOSS : SONG, i = step % 16, bar = (step >> 4) % 4, phrase = (step >> 6) % 4, t = nextAt + (i % 2 ? beat * .14 : 0);
+      if (i % 8 === 0 || i === 6 || (boss && i % 4 === 2)) { tone(midi(s.bass[bar]), t, .24, .5, 'triangle', 0, musicBus); tone(midi(s.bass[bar] + 12), t, .1, .22, 'sine', 0, musicBus); }
+      const l = LEAD[(i + phrase * 5) % 16];
+      if (l >= 0 && !(phrase === 3 && i > 11)) marimba(60 + s.chord[bar][l] + (phrase % 2 && i % 3 === 0 ? 12 : 0), t, .34, musicBus);
+      if (i % 4 === 2) s.chord[bar].forEach(n => tone(midi(60 + n), t, .07, .09, 'triangle', 0, musicBus));
+      hiss(t, .035, i % 4 === 2 ? .16 : .06, 'highpass', 7000, 0, 1, musicBus);
+      if (i % 8 === 4) { tone(780, t, .07, .15, 'square', 700, musicBus); hiss(t, .08, .22, 'bandpass', 1900, 0, 2, musicBus); }
+      if (phrase === 1 && i === 15) tone(1650, t, .3, .1, 'sine', 0, musicBus);
+      nextAt += beat; step++;
+    }
+  }
+  // Своя музыка по характеру босса: audio/music_boss_<тема>.mp3. Остальным боссам достаются номерные треки по кругу.
+  const THEMES = {
+    sea: 'crab octopus pickle squid clog lobster', hot: 'chili taco kettle grill', circus: 'popcorn clown', mafia: 'pizza raccoon fries', gothic: 'garlic beet spider pumpkin', east: 'sushi banana fugu',
+    machine: 'toaster mixer blender fridge golem grater tincan', ring: 'burger avocado chicken steak lasagna', magic: 'wizard coconut genie', royal: 'king cake dumpling fountain'
+  };
+  const themeOf = who => Object.keys(THEMES).find(k => THEMES[k].split(' ').includes(who));
+  let theme;
+  function music(what, n = song, who) { // what: 'menu', 'boss' или 'game', n: номер трека, who: какой босс
+    if (what === 'menu' && kind === 'menu' && want && (playing.length || loaded.name.includes('music_menu') && !loaded.buf)) return; // меню и карта: мелодия идёт дальше без обрыва
+    kind = what; boss = what === 'boss'; song = n; theme = boss ? themeOf(who) : '';
+    if (ctx) stopMusic(.5);
+    want = true;
+    if (!ctx || !tracks) return; // список файлов ещё не пришёл, start() включит музыку
+    if (tracks.length) return playTrack(track());
+    step = 0; nextAt = ctx.currentTime + .1; timer = setInterval(tick, 60);
+  }
+  function track() {
+    const mine = theme && tracks.find(n => n === `audio/music_boss_${theme}.mp3`); if (mine) return mine;
+    const of = k => tracks.filter(n => n.startsWith('audio/music_' + k) && !/_boss_[a-z]/.test(n)), own = of(kind), game = own.length ? own : of('game'), set = game.length ? game : tracks;
+    return set[song % set.length];
+  }
+  function playTrack(name) {
+    if (menuBuf && name === MENU) return loopMenu();
+    if (loaded.name === name) { if (loaded.buf) loopFile(loaded.buf, ctx.currentTime + .05); return; } // ещё грузится: включится сам
+    loaded = { name, buf: null };
+    fetch('assets/' + name).then(r => { if (!r.ok) throw new Error(name); return r.arrayBuffer(); }).then(b => ctx.decodeAudioData(b)).then(buf => {
+      if (name === MENU) menuBuf = buf; // короткий, держим в памяти: в меню возвращаются часто
+      if (loaded.name !== name) return;
+      loaded.buf = buf;
+      if (want && track() === name) { stopMusic(); want = true; if (name === MENU) loopMenu(); else loopFile(buf, ctx.currentTime + .05); }
+    }).catch(e => { if (loaded.name === name) loaded = { name: '', buf: null }; console.warn('музыка не загрузилась', name, e); });
+  }
+  // Мелодия меню собрана точной петлёй в 16 тактов, после неё в файле лежит секунда начала: сдвиг от MP3 не слышен.
+  const MENU = 'audio/music_menu.mp3', MENU_LOOP = 30.4907;
+  let menuBuf = null;
+  function loopMenu() {
+    if (menuBuf.duration < MENU_LOOP + .6) return loopFile(menuBuf, ctx.currentTime + .05);
+    const s = ctx.createBufferSource(), g = ctx.createGain();
+    s.buffer = menuBuf; s.loop = true; s.loopStart = .5; s.loopEnd = .5 + MENU_LOOP; g.gain.value = 1.6;
+    s.connect(g).connect(musicBus); s.start();
+    keep(s, g); console.info("музыка меню", ctx.state);
+  }
+  function keep(s, g) { const p = { s, g }; playing.push(p); s.onended = () => { playing = playing.filter(q => q !== p); }; }
+  // Конец трека плавно переходит в начало, поэтому бесшовная петля от автора не нужна.
+  const FADE = 2;
+  function loopFile(buf, at) {
+    const s = ctx.createBufferSource(), g = ctx.createGain(), next = at + Math.max(FADE, buf.duration - FADE);
+    s.buffer = buf; s.connect(g).connect(musicBus);
+    g.gain.setValueAtTime(0, at); g.gain.linearRampToValueAtTime(1.6, at + FADE / 2);
+    g.gain.setValueAtTime(1.6, next); g.gain.linearRampToValueAtTime(0, next + FADE);
+    s.start(at); s.stop(next + FADE);
+    keep(s, g);
+    const plan = () => { if (next - ctx.currentTime < 1) loopFile(buf, next); else loopTimer = setTimeout(plan, 400); };
+    loopTimer = setTimeout(plan, 400);
+  }
+  function stopMusic(fade = .15) { // затухание вместо обрыва
+    want = false; clearInterval(timer); clearTimeout(loopTimer);
+    for (const { s, g } of playing) {
+      const now = ctx.currentTime, v = g.gain.value;
+      g.gain.cancelScheduledValues(0); g.gain.setValueAtTime(v, now); g.gain.linearRampToValueAtTime(0, now + fade); s.stop(now + fade);
+    }
+    playing = [];
+  }
+  function hold(v) { held = v; if (ctx) v ? ctx.suspend() : ctx.resume(); } // игру свернули: тишина до возвращения
+
+  root.Sound = { start, hold, play, music, stopMusic, on, apply, get state() { return { ctx: ctx && ctx.state, kind, want, playing: playing.length, track: tracks && track() }; } };
+})(self);
